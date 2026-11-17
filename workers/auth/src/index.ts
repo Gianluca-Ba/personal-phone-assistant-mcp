@@ -19,6 +19,37 @@ interface Env {
   OAUTH_STEP_UP: DurableObjectNamespace<OAuthStepUpState>;
 }
 const scopes = ["calls:read", "calls:write", "calls:execute", "offline_access"];
+const grantFailureReasons = new Map<string, ReadonlySet<string>>([
+  [
+    "authorization-code-grant",
+    new Set([
+      "client_mismatch",
+      "code_malformed",
+      "code_mismatch",
+      "code_replayed",
+      "code_verifier_mismatch",
+      "grant_not_found",
+      "pkce_method_invalid",
+      "redirect_uri_invalid",
+      "redirect_uri_mismatch",
+    ]),
+  ],
+  [
+    "refresh-token-grant",
+    new Set([
+      "client_mismatch",
+      "grant_not_found",
+      "refresh_token_expired",
+      "refresh_token_malformed",
+      "refresh_token_mismatch",
+    ]),
+  ],
+  [
+    "resource-indicator",
+    new Set(["grant_audience_unbound", "legacy_grant_unbound"]),
+  ],
+  ["token-exchange-callback", new Set(["scope_step_up_required"])],
+]);
 const provider = new OAuthAuthorizationServer<Env>({
   issuer: ISSUER,
   resources: [RESOURCE],
@@ -27,6 +58,21 @@ const provider = new OAuthAuthorizationServer<Env>({
   clientRegistrationEndpoint: "/oauth/register",
   accessTokenTTL: 300,
   refreshTokenTTL: 2592000,
+  onError({ code, status, internal }) {
+    if (code !== "invalid_grant" || status !== 400) return;
+    const { category, reason } = internal;
+    const knownFailure = grantFailureReasons.get(category)?.has(reason);
+    // Report only static provider reason codes. Descriptions, request fields
+    // and internal details are not safe diagnostic data.
+    console.info(
+      JSON.stringify({
+        event: "oauth_invalid_grant",
+        status,
+        category: knownFailure ? category : "unclassified",
+        reason: knownFailure ? reason : "unclassified",
+      }),
+    );
+  },
   async tokenExchangeCallback(options) {
     const key = await stepUpKey(
       options.userId,
@@ -49,6 +95,10 @@ const provider = new OAuthAuthorizationServer<Env>({
       throw new OAuthError("invalid_grant", {
         description:
           "Fresh owner authorization is required for additional scopes",
+        internal: {
+          category: "token-exchange-callback",
+          reason: "scope_step_up_required",
+        },
       });
     }
   },

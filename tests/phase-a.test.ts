@@ -1,6 +1,7 @@
 import { beforeAll, afterAll, expect, it } from "vitest";
 import { createTestHarness } from "wrangler";
 import { filters, searchInput, quote, CallData } from "../workers/mcp/src/data";
+import { login } from "./support";
 const secret = "test-owner-secret-32-characters-minimum";
 const harness = createTestHarness({
   workers: [
@@ -294,7 +295,7 @@ it("rejects unregistered redirect URIs and a mismatched PKCE verifier", async ()
   }))
     url.searchParams.set(k, v);
   expect((await auth.fetch(url, { redirect: "manual" })).status).toBe(400);
-  const { login } = await import("./support");
+  harness.clearLogs();
   const rejected = await login(
     auth,
     "calls:read",
@@ -304,4 +305,172 @@ it("rejects unregistered redirect URIs and a mismatched PKCE verifier", async ()
   );
   expect(rejected.error).toBe("invalid_grant");
   expect(rejected.access_token).toBeUndefined();
+  await expectGrantDiagnostic(
+    "authorization-code-grant",
+    "code_verifier_mismatch",
+  );
+});
+
+function refresh(tokens: { clientId: string; refresh_token: string }) {
+  return auth.fetch(issuer + "/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token,
+      client_id: tokens.clientId,
+      resource,
+    }),
+  });
+}
+
+async function expectGrantDiagnostic(category: string, reason: string) {
+  await expect
+    .poll(() =>
+      harness
+        .getLogs()
+        .map((log) => log.message)
+        .filter((message) => message.includes('"event":"oauth_invalid_grant"')),
+    )
+    .toEqual([
+      JSON.stringify({
+        event: "oauth_invalid_grant",
+        status: 400,
+        category,
+        reason,
+      }),
+    ]);
+}
+
+it("rotates a healthy read grant twice without asking for broader scopes", async () => {
+  let tokens = await login(auth, "calls:read offline_access", secret);
+  for (let i = 0; i < 2; i++) {
+    const response = await refresh(tokens);
+    expect(response.status).toBe(200);
+    const renewed = (await response.json()) as typeof tokens;
+    expect(typeof renewed.refresh_token).toBe("string");
+    expect(renewed.refresh_token === tokens.refresh_token).toBe(false);
+    expect(renewed.scope).toBe("calls:read offline_access");
+    expect(renewed.expires_in).toBe(300);
+    const read = await mcp.fetch(resource, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${renewed.access_token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(read.status).toBe(200);
+    tokens = { ...renewed, clientId: tokens.clientId };
+  }
+});
+
+it("diagnoses a competing refresh that displaced a newer token", async () => {
+  const tokens = await login(auth, "calls:read offline_access", secret);
+  const first = await refresh(tokens);
+  expect(first.status).toBe(200);
+  const firstRenewal = (await first.json()) as typeof tokens;
+  // Two clients held the same credential. The provider accepts the
+  // immediately previous refresh token, so the second exchange can succeed.
+  const second = await refresh(tokens);
+  expect(second.status).toBe(200);
+  const secondRenewal = (await second.json()) as typeof tokens;
+
+  harness.clearLogs();
+  const rejected = await refresh({
+    ...firstRenewal,
+    clientId: tokens.clientId,
+  });
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toEqual({
+    error: "invalid_grant",
+    error_description: "Invalid refresh token",
+  });
+  await expectGrantDiagnostic("refresh-token-grant", "refresh_token_mismatch");
+  expect(
+    (await refresh({ ...secondRenewal, clientId: tokens.clientId })).status,
+  ).toBe(200);
+});
+
+it("can identify the displaced token after two simultaneous refreshes", async () => {
+  const original = await login(auth, "calls:read offline_access", secret);
+  const attempts = await Promise.all([refresh(original), refresh(original)]);
+  expect(attempts.map((attempt) => attempt.status)).toEqual([200, 200]);
+  const renewals = (await Promise.all(
+    attempts.map((attempt) => attempt.json()),
+  )) as (typeof original)[];
+  expect(renewals[0].refresh_token === renewals[1].refresh_token).toBe(false);
+
+  harness.clearLogs();
+  const next = await Promise.all(
+    renewals.map((tokens) =>
+      refresh({ ...tokens, clientId: original.clientId }),
+    ),
+  );
+  expect(next.map((attempt) => attempt.status).sort()).toEqual([200, 400]);
+  await expectGrantDiagnostic("refresh-token-grant", "refresh_token_mismatch");
+});
+
+it("distinguishes a replaced same-client grant from a rotated token", async () => {
+  const old = await login(auth, "calls:read offline_access", secret);
+  const current = await login(
+    auth,
+    "calls:read offline_access",
+    secret,
+    old.clientId,
+  );
+
+  harness.clearLogs();
+  const rejected = await refresh(old);
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toEqual({
+    error: "invalid_grant",
+    error_description: "Grant not found",
+  });
+  await expectGrantDiagnostic("refresh-token-grant", "grant_not_found");
+  expect((await refresh(current)).status).toBe(200);
+});
+
+it("reports intentional scope step-up as distinct from a failed renewal", async () => {
+  const read = await login(auth, "calls:read offline_access", secret);
+  const challenge = await mcp.fetch(resource, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${read.access_token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "resolve_inbound_request", arguments: {} },
+    }),
+  });
+  expect(challenge.status).toBe(403);
+  expect(challenge.headers.get("WWW-Authenticate")).toContain(
+    "insufficient_scope",
+  );
+
+  harness.clearLogs();
+  const rejected = await refresh(read);
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toEqual({
+    error: "invalid_grant",
+    error_description:
+      "Fresh owner authorization is required for additional scopes",
+  });
+  await expectGrantDiagnostic(
+    "token-exchange-callback",
+    "scope_step_up_required",
+  );
+
+  const current = await login(
+    auth,
+    "calls:read calls:write offline_access",
+    secret,
+    read.clientId,
+  );
+  expect((await refresh(current)).status).toBe(200);
 });
