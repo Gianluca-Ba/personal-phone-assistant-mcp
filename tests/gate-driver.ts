@@ -21,6 +21,7 @@ export default {
       "setCreationTestSecret",
       "setApprovalTestTtl",
       "setDestinationTestPolicy",
+      "setTestOwnerPanel",
       "register",
       "approve",
       "status",

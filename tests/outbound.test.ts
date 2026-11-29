@@ -1040,8 +1040,56 @@ it("destination restrictions are rechecked at approval if policy changes after c
     g = gate(s.id),
     before = await stats();
   await g.setDestinationTestPolicy("all_standard", '["+81"]');
-  await expect(g.approve(approve(s), actor)).rejects.toThrow(
-    "DESTINATION_NOT_ALLOWED",
-  );
-  expect((await stats()).approve ?? 0).toBe(before.approve ?? 0);
+  try {
+    await expect(g.approve(approve(s), actor)).rejects.toThrow(
+      "DESTINATION_NOT_ALLOWED",
+    );
+    expect((await stats()).approve ?? 0).toBe(before.approve ?? 0);
+  } finally {
+    await g.setDestinationTestPolicy("allowlist", "[]");
+  }
+});
+
+it("gives the signed-in owner the staging clarification panel only for this active call", async () => {
+  const s = await create(),
+    g = gate(s.id);
+  const origin = "https://private-panel.example.test";
+  await g.setTestOwnerPanel("staging", origin);
+  try {
+    expect(await g.status(actor)).not.toHaveProperty(
+      "owner_clarification_panel",
+    );
+    const submitted = await g.approve(approve(s), actor);
+    expect(submitted.owner_clarification_panel).toBe(
+      origin + "/owner/calls/" + s.id,
+    );
+    expect(await g.status(actor)).toMatchObject({
+      owner_clarification_panel: submitted.owner_clarification_panel,
+    });
+    await expect(
+      g.status({ ...actor, clientId: "another-client" }),
+    ).rejects.toThrow("REQUEST_OWNER_MISMATCH");
+    await g.setTestOwnerPanel(
+      "staging",
+      "https://credentials@private-panel.example.test",
+    );
+    expect(await g.status(actor)).not.toHaveProperty(
+      "owner_clarification_panel",
+    );
+    await g.setTestOwnerPanel("off", origin);
+    expect(await g.status(actor)).not.toHaveProperty(
+      "owner_clarification_panel",
+    );
+    await g.setTestOwnerPanel("staging", origin);
+    await env.DB.prepare(
+      "UPDATE outbound_requests SET status='completed' WHERE id=?",
+    )
+      .bind(s.id)
+      .run();
+    expect(await g.status(actor)).not.toHaveProperty(
+      "owner_clarification_panel",
+    );
+  } finally {
+    await g.setTestOwnerPanel("off", "");
+  }
 });

@@ -63,6 +63,8 @@ export interface OutboundEnv extends DestinationEnv {
   OUTBOUND_EXECUTION_ENABLED?: string;
   OUTBOUND_CONFIRMATION_POLICY?: string;
   OUTBOUND_CONTRACT_VERIFIED?: string;
+  OWNER_CLARIFICATION_MODE?: string;
+  OWNER_PANEL_ORIGIN?: string;
   OUTBOUND_API_SECRET?: string;
   OUTBOUND_APPROVAL_SECRET?: string;
   OUTBOUND_RATE_LIMIT_PER_HOUR?: string;
@@ -442,9 +444,22 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     return {
       id: s.id,
       state: "submitted",
+      ...this.ownerPanel(s),
       message:
         "Approval submitted. Read get_outbound_status for the actual call outcome.",
     };
+  }
+  private ownerPanel(s: Snapshot) {
+    const origin = this.env.OWNER_PANEL_ORIGIN;
+    if (
+      s.language !== "ja" ||
+      this.env.OWNER_CLARIFICATION_MODE !== "staging" ||
+      !origin
+    )
+      return {};
+    const url = URL.parse(origin);
+    if (!url || url.protocol !== "https:" || url.origin !== origin) return {};
+    return { owner_clarification_panel: origin + "/owner/calls/" + s.id };
   }
   async status(p: Principal) {
     this.authorize(p, "calls:read");
@@ -480,6 +495,9 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     return {
       id: s.id,
       state,
+      ...(state === "calling" || state === "submitted"
+        ? this.ownerPanel(s)
+        : {}),
       control_state: s.state,
       phone_state: row?.status ?? "missing",
       answered_at: row?.answered_at ?? null,

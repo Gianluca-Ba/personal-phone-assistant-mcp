@@ -168,7 +168,7 @@ function makeServer(env: Env, principal: Principal) {
     {
       ...oauthToolMetadata("get_outbound_status"),
       description:
-        "Read outbound request status, duration and errors without executing calls.",
+        "Read outbound request status, duration and errors. When owner_clarification_panel is returned for an active call, show the owner its private link so they can keep it open for time-limited questions.",
       inputSchema: statusInput,
       annotations,
     },

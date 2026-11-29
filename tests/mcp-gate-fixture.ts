@@ -5,6 +5,10 @@ import {
   type Snapshot,
 } from "../workers/mcp/src/outbound";
 export class OutboundGate extends ProductionGate {
+  async setTestOwnerPanel(mode: string, origin: string) {
+    this.env.OWNER_CLARIFICATION_MODE = mode;
+    this.env.OWNER_PANEL_ORIGIN = origin;
+  }
   async setApprovalTestTtl(value: string | undefined) {
     this.env.OUTBOUND_APPROVAL_TTL_MINUTES = value;
   }
