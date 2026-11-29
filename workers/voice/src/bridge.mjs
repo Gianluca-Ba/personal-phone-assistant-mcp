@@ -19,6 +19,8 @@ import {
   spellingGroups,
   inspectSpellingGroup,
   declinesEmail,
+  requestsEmail,
+  forbidsEmailDisclosure,
 } from "./spelling.mjs";
 import { composeOutboundTask, speechViolation } from "./spoken-policy.mjs";
 import {
@@ -2285,10 +2287,11 @@ export class VoiceBridge {
       if (
         this.context.dialogue_candidate_observed &&
         !this.controller.hold &&
-        !this.controller.menu?.isIvr &&
-        declinesEmail(text)
-      )
-        this.recipientDeclinedEmail = true;
+        !this.controller.menu?.isIvr
+      ) {
+        if (declinesEmail(text)) this.recipientDeclinedEmail = true;
+        else if (requestsEmail(text)) this.recipientRequestedEmail = true;
+      }
       this.silence.activity();
       this.context.recipient_heard = true;
       this.controller.event({ type: "recipient_answer" });
@@ -2898,6 +2901,12 @@ export class VoiceBridge {
             spelling === "dictation_unmatched_group"
           ) {
             await this.rejectSpokenResponse(id, spelling);
+          } else if (
+            spelling === "single_group" &&
+            (!this.recipientRequestedEmail ||
+              forbidsEmailDisclosure(this.context.instructions ?? ""))
+          ) {
+            await this.rejectSpokenResponse(id, "dictation_not_authorized");
           } else if (spelling === "single_group") {
             // Do not play a second spelling block on the same recipient turn.
             // Even provider retries with a different response ID must wait.

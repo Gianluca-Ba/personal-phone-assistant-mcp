@@ -273,3 +273,26 @@ it("discards a Nova interim without treating it as a reply, only after five seco
   expect(messages(f)).toBe(prior + 1); // a delayed real final is still delivered
   expect(b.context.latest_task_request.recipient_answer_at).toBe(f.now());
 });
+it.each([
+  ["Dictate abc@demo.test if the recipient accepts.", "はい。"],
+  [
+    "Do not disclose my email address abc@demo.test.",
+    "メールアドレスを教えてください。",
+  ],
+  [
+    "Non comunicare l’indirizzo email abc@demo.test.",
+    "メールアドレスを教えてください。",
+  ],
+])(
+  "keeps spelling private until both the task and the human exchange permit it",
+  async (task, answer) => {
+    const f = await fixture(task);
+    await f.recipient("もしもし。");
+    await f.recipient(answer);
+    await f.generate("private", "エー・ビー・シー、ここまでよろしいですか。");
+    expect(f.frames()).toHaveLength(0);
+    expect(f.b.responses.get("private").blockReason).toBe(
+      "dictation_not_authorized",
+    );
+  },
+);

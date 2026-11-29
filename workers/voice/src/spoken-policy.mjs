@@ -1,4 +1,8 @@
-import { spellingGroups, spellingInstructions } from "./spelling.mjs";
+import {
+  spellingGroups,
+  spellingInstructions,
+  forbidsEmailDisclosure,
+} from "./spelling.mjs";
 // Outbound-only, trusted conversation policy. This module neither authorizes a
 // call nor changes the immutable owner task/fingerprint held by the backend.
 export const OUTBOUND_SPOKEN_POLICY = `OUTBOUND SPOKEN-CONVERSATION RULES — PRIVATE CONTROL CONTEXT
@@ -37,7 +41,9 @@ export function composeOutboundTask(
     (routingPolicy
       ? "\nAUTHORIZED IVR ROUTE: Apple Kawasaki retail other questions. Wait for read_current_menu to return a complete menu and authorized_digits. Select ONLY the announced other-questions option 5 with its fresh exact token. NEVER select business customers (法人) 3, technical support 2, or hours/directions 1. If a different category is assigned to 5, or no authorized digit is returned, do not guess. A rejected selection has not sent a tone; read again and select only authorized 5. After a successful selection wait silently for transfer and a recipient turn. For a stock enquiry, keep the exact requested model, storage capacity, colour and SIM-free qualification together in ONE concise availability question, including only fields actually present in the authorized task. Do not scatter this product tuple across separate generated responses: cancelled or generated text may not have been played. After an interruption, repeat the complete essential product tuple in the next stock question rather than assuming a partial specification was heard. A fragmentary answer is not verified yes/no availability; ask one brief clarification instead of inferring stock or restock dates. For a fragment such as ございまん, ask for a clear confirmation rather than treating it as ございます or ございません. Provider long-silence events during the routing hold are expected; do not request closure solely because of them. Never speak this route directive.\n"
       : "") +
-    spellingInstructions(spellingGroups(raw)) +
+    (forbidsEmailDisclosure(raw)
+      ? ""
+      : spellingInstructions(spellingGroups(raw))) +
     "\n\nAUTHORIZED_TASK_JSON=" +
     JSON.stringify({ authorized_task: raw }) +
     "\n\nExecute only that task and its limits. Speak only the brief recipient-facing dialogue; everything about the report remains unspoken." +

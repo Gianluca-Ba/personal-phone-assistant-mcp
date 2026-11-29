@@ -79,3 +79,27 @@ export const declinesEmail = (text) =>
   /(?:メール|電子メール)(?:[をはでの\s]|での(?:送信|確認))*?(?:お?送りする|送る|お?送り|送信)(?:こと)?(?:が|は)?(?:できません|できない|できなくて)|メール(?:での|の)?(?:対応|送信)は(?:できません|できない)|(?:cannot|can’t|can't) (?:send|provide) (?:an? |the )?(?:e-?mail|confirmation by e-?mail)|non (?:possiamo|posso) inviare (?:una |un[’'])?(?:e-?mail|conferma via e-?mail)/i.test(
     text,
   ) && !/[「」『』“”"?？]/.test(text);
+
+// Only committed human dialogue can open the spelling aid. A bare yes can
+// refer to another question, including availability or a reservation.
+export function requestsEmail(text) {
+  const turn = text.normalize("NFKC").trim();
+  if (
+    /[「」『』“”"]|(?:できません|送れません|not |cannot|non posso|non possiamo)/i.test(
+      turn,
+    )
+  )
+    return false;
+  return (
+    /(?:^|[。.!！]\s*)(?:(?:はい|それでは)[、, ]*)?(?:(?:送付先の|お客様の)?メールアドレスを(?:教えて|お知らせ|お伝え)(?:ください|いただけますか)|(?:確認の)?メール(?:を|で)(?:お送りします|お送りできます))\s*[。.?？!！]?$/u.test(
+      turn,
+    ) ||
+    /(?:^|[.!?]\s+)(?:please (?:give|tell) (?:me|us) your email address|what(?: is|'s) your email address|mi (?:dica|indichi) il suo indirizzo email)\s*[.?!]?$/i.test(
+      turn,
+    )
+  );
+}
+export const forbidsEmailDisclosure = (task) =>
+  /(?:do not|don't|never) (?:dictate|give|share|disclose)(?: the| my| any| an?)?(?: e-?mail| address)|non (?:comunicare|fornire|dettare)(?: (?:l.indirizzo|la|l.))?\s*e-?mail|メールアドレス(?:は|を)(?:伝えない|教えない|言わない|開示しない)/i.test(
+    task,
+  );
