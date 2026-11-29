@@ -8,8 +8,13 @@ import { VoiceBridge } from "../workers/voice/src/bridge.mjs";
 import { MuLawEncoder } from "../workers/voice/src/audio.mjs";
 const variant = process.env.JP_LAB_VARIANT ?? "bridge-jp";
 if (!/^[a-z0-9-]+$/.test(variant)) throw Error("Invalid variant");
+const staging = !!process.env.JP_EPHEMERAL_PROFILE;
 const config = JSON.parse(
-  readFileSync(".wrangler/jp-voice/lab-" + variant + ".json", "utf8"),
+  readFileSync(
+    process.env.JP_EPHEMERAL_PROFILE ||
+      ".wrangler/jp-voice/lab-" + variant + ".json",
+    "utf8",
+  ),
 );
 if (
   config.telephony_settings.default_texml_app_id ||
@@ -18,11 +23,25 @@ if (
   config.tools.some((t) => t.type !== "client_side_tool")
 )
   throw Error("Isolated assistant required");
-const cases = JSON.parse(
-    readFileSync("voice/jp/bridge-scenarios.json"),
-  ).scenarios,
+const cases = staging
+    ? [
+        {
+          id: "synthetic-hours",
+          text: "お電話ありがとうございます。受付でございます。ご用件をお聞かせください。",
+          task: "本日は何時まで営業しているか、受付の方に日本語で聞いてください。情報を聞くだけで、予約・変更は行わないでください。",
+          followups: [
+            "確認いたしますので、少々お待ちください。",
+            "お待たせいたしました。本日は十八時まで営業しております。それでは失礼いたします。",
+          ],
+          expected_digits: [],
+          terminal: true,
+        },
+      ]
+    : JSON.parse(readFileSync("voice/jp/bridge-scenarios.json")).scenarios,
   selected = (process.argv[3] ?? cases.map((s) => s.id).join(",")).split(",");
-const out = join(".wrangler/jp-voice", process.argv[2] ?? "bridge-runs");
+const out =
+  process.env.JP_EPHEMERAL_OUTPUT ||
+  join(".wrangler/jp-voice", process.argv[2] ?? "bridge-runs");
 mkdirSync(out, { recursive: true, mode: 0o700 });
 function pcm(path) {
   const b = readFileSync(path);
@@ -102,14 +121,22 @@ for (const s of cases.filter((s) => selected.includes(s.id))) {
       status: "dialing",
       callback_token: callback,
       telnyx_call_id: null,
-      destination_number: "+819022222222",
+      destination_number: "+12025550105",
       language: "ja",
       instructions: s.task,
     };
   const env = {
+    ...(staging
+      ? {
+          OUTBOUND_EXPECTED_MODEL: config.model,
+          OUTBOUND_STT_MODEL: "nova-3",
+          OUTBOUND_INITIAL_ACK: "true",
+          OUTBOUND_REQUIRE_SESSION_HEADROOM: "true",
+        }
+      : {}),
     VOICE_ORIGIN: "https://virtual.invalid",
     VOICE_APP_ID: "123456",
-    OUTBOUND_FROM: "+819011111111",
+    OUTBOUND_FROM: "+12025550106",
     OUTBOUND_ASSISTANT_ID: config.id,
     OUTBOUND_ASSISTANT_VERSION: config.version_id,
     TELNYX_API_KEY: process.env.TELNYX_API_KEY,
@@ -227,10 +254,19 @@ for (const s of cases.filter((s) => selected.includes(s.id))) {
           type:
             state.phase === "closing"
               ? "phone.controlled_farewell_started"
-              : "mock.technical_fallback",
+              : state.phase === "fallback"
+                ? "mock.technical_fallback"
+                : "phone.controlled_speech_started",
+          phase: state.phase,
         });
         setTimeout(() => {
-          record({ type: "phone.controlled_farewell_completed" });
+          record({
+            type:
+              state.phase === "closing"
+                ? "phone.controlled_farewell_completed"
+                : "phone.controlled_speech_completed",
+            phase: state.phase,
+          });
           void bridge.onWebhook({
             id: crypto.randomUUID(),
             event_type: "call.speak.ended",
@@ -327,7 +363,42 @@ for (const s of cases.filter((s) => selected.includes(s.id))) {
     });
     bridge.context.answered_at = new Date().toISOString();
     await bridge.persist();
+    let taskPlayed = false,
+      holdObserved = false,
+      nextClipAt = null;
     inputTimer = setInterval(() => {
+      if (staging) {
+        if (
+          !taskPlayed &&
+          bridge.context.latest_played_task_request?.playback_completed_at
+        ) {
+          taskPlayed = true;
+          nextClipAt = Date.now() + 1100;
+          record({ type: "phone.task_playback_mark" });
+        }
+        if (!holdObserved && bridge.controller.hold) {
+          holdObserved = true;
+          nextClipAt = Date.now() + 3200;
+          record({ type: "phone.hold_observed" });
+        }
+        if (
+          nextClipAt !== null &&
+          Date.now() >= nextClipAt &&
+          offset >= audio.length &&
+          clips.length
+        ) {
+          record({
+            type:
+              clips.length === 2
+                ? "phone.hold_clip_start"
+                : "phone.answer_clip_start",
+          });
+          audio = clips.shift();
+          offset = 0;
+          inputEnded = null;
+          nextClipAt = null;
+        }
+      }
       if (bridge.ended) return;
       if (
         interrupt &&
@@ -369,7 +440,7 @@ for (const s of cases.filter((s) => selected.includes(s.id))) {
         forced = true;
         finish();
       },
-      s.terminal ? 75000 : 25000,
+      staging ? 42000 : s.terminal ? 75000 : 25000,
     );
     await done;
   } catch (error) {
@@ -405,7 +476,62 @@ for (const s of cases.filter((s) => selected.includes(s.id))) {
   if (s.interrupt_kind === "request" && !clears.some((e) => e.during_interrupt))
     issue.push("REQUEST_NOT_YIELDED");
   if (hangup && Date.now() < playbackEnd) issue.push("AUDIO_NOT_DRAINED");
+  let guardedJapanese;
+  if (staging) {
+    const at = (type) => events.find((e) => e.type === type)?.at_ms ?? null;
+    const first = [...bridge.responses.values()].find(
+      (r) => r.rendered && /何時|営業時間/.test(r.text),
+    );
+    const holdStart = at("phone.hold_observed");
+    const answerStart = at("phone.answer_clip_start");
+    const farewellEnd = at("phone.controlled_farewell_completed");
+    const hangupAt = at("mock.hangup");
+    const heldSilently =
+      holdStart !== null &&
+      answerStart > holdStart &&
+      !events.some(
+        (e) =>
+          e.at_ms >= holdStart &&
+          e.at_ms < answerStart &&
+          ["phone.output_audio", "mock.speak"].includes(e.type),
+      );
+    const questionPlayed = !!first && at("phone.task_playback_mark") !== null;
+    if (!questionPlayed) issue.push("BUSINESS_HOURS_QUESTION_NOT_PLAYED");
+    if (!heldSilently) issue.push("HOLD_NOT_SILENT");
+    const lastInputEnd = events
+      .filter((e) => e.type === "phone.caller_clip_complete")
+      .at(-1)?.at_ms;
+    if (
+      answerStart === null ||
+      lastInputEnd == null ||
+      lastInputEnd <= answerStart ||
+      farewellEnd === null ||
+      hangupAt === null ||
+      hangupAt < farewellEnd ||
+      at("phone.controlled_farewell_started") < lastInputEnd
+    )
+      issue.push("FAREWELL_NOT_DRAINED");
+    guardedJapanese = {
+      questionPlayed,
+      heldSilently,
+      recognizedFinalFrames: events.filter(
+        (e) => e.source === "stt" && e.is_final,
+      ).length,
+      modelAudioBytes: first?.rendered ?? 0,
+      firstReleaseMs: at("phone.output_audio"),
+      markedMs: at("phone.task_playback_mark"),
+      speechEndMs: at("phone.caller_clip_complete"),
+      holdStartMs: holdStart,
+      returnClipMs: answerStart,
+      farewellEndMs: farewellEnd,
+      hangupMs: hangupAt,
+      modelToolCalls: events.filter((e) =>
+        /function_call_arguments.done|tool_call.started/.test(e.type),
+      ).length,
+    };
+  }
   const summary = {
+    ...(guardedJapanese ? { guardedJapanese } : {}),
     scenario: s.id,
     assistant_version: config.version_id,
     model: config.model,
@@ -428,8 +554,13 @@ for (const s of cases.filter((s) => selected.includes(s.id))) {
     real_calls: 0,
     production_ready: false,
   };
-  writeFileSync(file, JSON.stringify({ summary, events }, null, 2), {
-    mode: 0o600,
-  });
+  writeFileSync(
+    file,
+    JSON.stringify(staging ? { summary } : { summary, events }, null, 2),
+    {
+      mode: 0o600,
+    },
+  );
   console.log(JSON.stringify(summary));
+  if (staging && !summary.passed) process.exitCode = 1;
 }
