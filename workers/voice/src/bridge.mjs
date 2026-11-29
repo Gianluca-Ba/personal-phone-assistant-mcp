@@ -13,7 +13,13 @@ import {
   genuineInterruption,
   classifyRecipientTurn,
   isAudibilityCheck,
+  isNoiseAnnotation,
 } from "./turns.mjs";
+import {
+  spellingGroups,
+  inspectSpellingGroup,
+  declinesEmail,
+} from "./spelling.mjs";
 import { composeOutboundTask, speechViolation } from "./spoken-policy.mjs";
 import {
   appointmentMismatch,
@@ -38,6 +44,12 @@ import { PlaybackMarks } from "../../../scripts/jp-playback-marks.mjs";
 import { decodeMuLaw, MuLawEncoder } from "./audio.mjs";
 import { dialPayload, taskFingerprint, statusForEnd } from "./contract.mjs";
 import { sha256, sameSecret, parseState } from "./security.mjs";
+import {
+  readProvider,
+  safeFailure,
+  checkPrepaidCredit,
+  PreflightError,
+} from "./transport-health.mjs";
 const json = (body, status = 200) => Response.json(body, { status });
 const uuid = () => crypto.randomUUID();
 const MAX_TRANSCRIPT_CHARS = 3000;
@@ -101,6 +113,7 @@ export class VoiceBridge {
     this.background = (p) => p.catch(() => {});
     this.now = now;
     this.responses = new Map();
+    this.spellingPlan = null;
     this.incoming = new Map();
     this.sttQueue = [];
     this.webhookOperations = new Map();
@@ -119,6 +132,20 @@ export class VoiceBridge {
     this.speechLimit();
     this.recognitionModel();
     this.routingHoldLimit();
+    // Serialize the register operation through its async reads and prewarm. Each
+    // caller still passes the row, identity and fingerprint checks independently.
+    const prior = this.registering ?? Promise.resolve();
+    const pending = prior
+      .catch(() => {})
+      .then(() => this.registerValidated(body));
+    this.registering = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.registering === pending) this.registering = null;
+    }
+  }
+  async registerValidated(body) {
     const existing = await this.load();
     const row = await this.env.DB.prepare(
       "SELECT * FROM outbound_requests WHERE id = ?",
@@ -173,30 +200,61 @@ export class VoiceBridge {
     }
     if (this.env.PREWARM_BEFORE_DIAL === "true") {
       this.preflightStage = "assistant_configuration";
-      const r = await this.providerFetch(
+      if (
+        this.ended ||
+        this.failing ||
+        this.context.failure ||
+        this.context.terminal_at ||
+        this.context.call_id
+      )
+        return json({ error: "Session already used" }, 409);
+      if (this.preflightStageCompleted && this.voiceReady)
+        return json({
+          endpoint: "https://api.telnyx.com/v2/calls",
+          payload: dialPayload(this.context, this.env),
+        });
+      if (this.env.OUTBOUND_PREPAID_CREDIT_CHECK === "true") {
+        await checkPrepaidCredit(
+          this.providerFetch,
+          this.env.TELNYX_API_KEY,
+        ).catch((error) => {
+          throw error instanceof PreflightError
+            ? error
+            : new PreflightError("credit_check_unavailable");
+        });
+      }
+      const r = await readProvider(
+        this.providerFetch,
         "https://api.telnyx.com/v2/ai/assistants/" +
           encodeURIComponent(this.env.OUTBOUND_ASSISTANT_ID),
-        {
-          headers: { Authorization: "Bearer " + this.env.TELNYX_API_KEY },
-          // Workers rejects redirect:"error"; manual also keeps credentials on this origin.
-          redirect: "manual",
-          signal: AbortSignal.timeout(5000),
-        },
+        this.env.TELNYX_API_KEY,
       );
       if (!r.ok) throw Error("Assistant preflight failed");
       const b = await r.json(),
         a = b.data ?? b;
       if (
         a.version_id !== this.env.OUTBOUND_ASSISTANT_VERSION ||
+        (this.env.OUTBOUND_EXPECTED_MODEL &&
+          a.model !== this.env.OUTBOUND_EXPECTED_MODEL) ||
+        (this.env.OUTBOUND_REQUIRE_SESSION_HEADROOM === "true" &&
+          !(
+            Number.isInteger(a.telephony_settings?.time_limit_secs) &&
+            a.telephony_settings.time_limit_secs >= 390
+          )) ||
         a.greeting !== "" ||
         a.tools.some((t) => t.type !== "client_side_tool")
       )
         throw Error("Assistant configuration drift");
       if (
         this.ownerClarification &&
-        !a.tools.some((t) => t.client_side_tool?.name === clarificationTool.client_side_tool.name)
+        !a.tools.some(
+          (t) =>
+            t.client_side_tool?.name ===
+            clarificationTool.client_side_tool.name,
+        )
       )
         throw Error("Staging assistant missing owner clarification tool");
+      let warmupDeadline;
       try {
         this.preflightStage = "provider_connections";
         await Promise.all([
@@ -206,16 +264,28 @@ export class VoiceBridge {
         this.preflightStage = "voice_session_ready";
         await Promise.race([
           this.voiceReadyPromise,
-          new Promise((_, reject) =>
-            setTimeout(() => reject(Error("Voice warmup timeout")), 10000),
-          ),
+          new Promise((_, reject) => {
+            warmupDeadline = setTimeout(
+              () => reject(Error("Voice warmup timeout")),
+              10000,
+            );
+          }),
         ]);
-        if (!this.voiceReady) throw Error("Voice warmup failed");
+        if (
+          !this.voiceReady ||
+          this.context.failure ||
+          this.failing ||
+          this.ended
+        )
+          throw Error("Voice warmup failed");
       } catch (error) {
         this.ended = true;
         this.cleanup();
         throw error;
+      } finally {
+        clearTimeout(warmupDeadline);
       }
+      this.preflightStageCompleted = true;
       this.preflightStage = "complete";
       this.orphanTimer = setTimeout(() => {
         if (!this.context.call_id) {
@@ -271,7 +341,7 @@ export class VoiceBridge {
     )
       .bind(id, this.context.request_id, this.context.callback_token, id)
       .run();
-    await this.bindConversation();
+    this.scheduleConversationMetadata();
   }
   async voiceAPI(action, body, operation, permitted = () => true) {
     if (
@@ -353,7 +423,21 @@ export class VoiceBridge {
       await tx.put(key, entry);
       return true;
     });
-    if (created) console.info(JSON.stringify(entry));
+    // Rich audit stays in the authenticated call record. Console metrics carry
+    // fixed event names and timings only, never digits, leg IDs or speech.
+    if (created)
+      console.info(
+        JSON.stringify({
+          event,
+          at: entry.at,
+          ...(Number.isFinite(details["duration_seconds"])
+            ? { duration_seconds: details["duration_seconds"] }
+            : {}),
+          ...(event === "hangup_completed"
+            ? { end_reason: this.context.end_reason }
+            : {}),
+        }),
+      );
   }
   async sendIvrDigit(digits, operation) {
     const tuning = dtmfTuning(this.env),
@@ -515,6 +599,10 @@ export class VoiceBridge {
       this.cleanup();
     }
   }
+  scheduleConversationMetadata(force = false) {
+    if (this.context?.conversation_id)
+      this.background(this.bindConversation(force).catch(() => {}));
+  }
   async bindConversation(force = false) {
     // Serialize metadata writes. An older PUT must not overwrite the final
     // audit when the callee ends the call while an update is still in flight.
@@ -532,6 +620,19 @@ export class VoiceBridge {
       (!this.context.call_id && this.context.metadata_prebound)
     )
       return;
+    const boundCallId = this.context.call_id;
+    if (boundCallId)
+      await this.env.DB.prepare(
+        "UPDATE outbound_requests SET conversation_id = ? WHERE id = ? AND callback_token = ? AND telnyx_call_id = ? AND (conversation_id IS NULL OR conversation_id = ?)",
+      )
+        .bind(
+          this.context.conversation_id,
+          this.context.request_id,
+          this.context.callback_token,
+          boundCallId,
+          this.context.conversation_id,
+        )
+        .run();
     const r = await this.providerFetch(
       "https://api.telnyx.com/v2/ai/conversations/" +
         encodeURIComponent(this.context.conversation_id),
@@ -543,9 +644,7 @@ export class VoiceBridge {
         },
         body: JSON.stringify({
           metadata: {
-            ...(this.context.call_id
-              ? { call_control_id: this.context.call_id }
-              : {}),
+            ...(boundCallId ? { call_control_id: boundCallId } : {}),
             from: this.context.from,
             to: this.context.destination,
             outbound_request_id: this.context.request_id,
@@ -563,6 +662,10 @@ export class VoiceBridge {
             system_farewell_played: this.context.system_farewell_played
               ? "true"
               : "false",
+            voice_stop_reason: this.context.stop_reason ?? "none",
+            voice_end_reason: this.context.failure
+              ? safeFailure(this.context.failure)
+              : (this.context.end_reason ?? "in_progress"),
             voice_output_audit_final: this.context.terminal_at
               ? "true"
               : "false",
@@ -676,20 +779,8 @@ export class VoiceBridge {
       },
     );
     if (!r.ok) throw Error("Conversation binding failed");
-    if (this.context.call_id)
-      await this.env.DB.prepare(
-        "UPDATE outbound_requests SET conversation_id = ? WHERE id = ? AND callback_token = ? AND telnyx_call_id = ? AND (conversation_id IS NULL OR conversation_id = ?)",
-      )
-        .bind(
-          this.context.conversation_id,
-          this.context.request_id,
-          this.context.callback_token,
-          this.context.call_id,
-          this.context.conversation_id,
-        )
-        .run();
     this.context.metadata_prebound = true;
-    this.context.metadata_bound = !!this.context.call_id;
+    this.context.metadata_bound = !!boundCallId;
     await this.persist();
   }
   async terminate(outcome, operation) {
@@ -748,7 +839,7 @@ export class VoiceBridge {
     } catch {}
     this.cleanupDelay = setTimeout(() => this.cleanup(), 15000);
     // Optional summary metadata must never delay an actual telephone hangup.
-    this.background(this.bindConversation(true));
+    this.scheduleConversationMetadata(true);
   }
   observeClosurePhase(phase, details = {}) {
     const timing = (this.context.closure_timing ??= {});
@@ -952,6 +1043,10 @@ export class VoiceBridge {
     );
     if (r.status !== 101 || !r.webSocket)
       throw Error("Speech recognition unavailable");
+    if (this.ended || this.failing) {
+      r.webSocket.close();
+      return;
+    }
     this.stt = r.webSocket;
     this.stt.accept();
     this.stt.addEventListener("message", (e) => {
@@ -1104,6 +1199,7 @@ export class VoiceBridge {
     );
   }
   speechStartReady() {
+    if (this.now() < (this.hesitationUntil ?? 0)) return false;
     if (this.turnOpen || this.controller.speaking || this.activity?.active)
       return false;
     return (
@@ -1669,6 +1765,7 @@ export class VoiceBridge {
         id !== this.controller.responseId
       )
         throw Error("Invalid buffered speech release");
+      if (response.spellingTurn) this.lastSpellingTurn = response.spellingTurn;
       this.encoder = new MuLawEncoder(this.outputRate);
       for (const chunk of response.chunks) {
         response.rendered += chunk.length;
@@ -1794,16 +1891,20 @@ export class VoiceBridge {
         !this.activity?.active &&
         !this.turnOpen &&
         !this.controller.speaking &&
+        this.now() >= (this.hesitationUntil ?? 0) &&
         (!response.recoveryQuestion ||
           (this.speechStartReady() &&
             !this.marks.pending.size &&
             this.controller.playback.remaining(this.now()) <= 0))
       ) {
         this.completeBufferedResponse(id, response, !response.recoveryQuestion);
-        if (response.recoveryQuestion)
+        if (response.recoveryQuestion) {
+          if (response.spellingTurn)
+            this.lastSpellingTurn = response.spellingTurn;
           this.background(
             this.playRecoveredTaskSpeech(id, response.recoveryQuestion),
           );
+        }
       }
     }
   }
@@ -1884,6 +1985,26 @@ export class VoiceBridge {
         this.context.controlled_close_requested
       )
         this.suppressCurrentResponse("recipient_wait_or_close");
+      // Leave time for the normal playback-acknowledged goodbye near the
+      // PSTN cap. A hold, a question still awaiting its answer, or speech
+      // always retains the turn; a carrier deadline can still end the leg.
+      const answered = Date.parse(this.context.answered_at);
+      if (
+        Number.isFinite(answered) &&
+        this.now() - answered >= 285000 &&
+        !this.context.controlled_close_requested &&
+        !this.modelMustRemainSilent() &&
+        !this.turnOpen &&
+        !this.activity?.active &&
+        !c.speaking &&
+        !c.responseActive &&
+        !c.assistantQuestionPending &&
+        !this.speakingOutput() &&
+        c.lastSpeechEnd !== null &&
+        this.now() - c.lastSpeechEnd >= 1200
+      ) {
+        this.requestControlledStop("call_duration_limit");
+      }
       const noQueuedAudio =
         !this.marks.pending.size &&
         c.playback.remaining(this.now()) <= 0 &&
@@ -2020,15 +2141,33 @@ export class VoiceBridge {
     if (this.ended || this.failing) return;
     this.recipientInterim = null;
     this.controller.routingHoldAudioOnly = false;
-    if (!/[\p{L}\p{N}]/u.test(text)) {
+    const noise = isNoiseAnnotation(text);
+    if (noise || !/[\p{L}\p{N}]/u.test(text)) {
       this.controller.event({
         type: "recipient_turn_untranscribed",
         interrupted: !!this.cancelledForTurn,
       });
       this.turnOpen = false;
-      this.observeUnrecognizedPickup();
+      if (!noise) this.observeUnrecognizedPickup();
       return;
     }
+    const turn = classifyRecipientTurn(text, { overlapped: this.overlapped });
+    if (turn.kind === "hesitation") {
+      // A bare filler is neither an answer nor a fresh task. Reserve a short
+      // acoustic pause even when STT sends an early final before the thought.
+      this.hesitationUntil = this.now() + 1000;
+      this.controller.acousticGuardUntil = Math.max(
+        this.controller.acousticGuardUntil,
+        this.hesitationUntil,
+      );
+      this.controller.event({
+        type: "recipient_turn_untranscribed",
+        interrupted: !!this.cancelledForTurn,
+      });
+      this.turnOpen = false;
+      return;
+    }
+    this.hesitationUntil = 0;
     if (this.context.stt_observations && /[五5].{0,6}押してください/.test(text))
       this.context.stt_observations.delivered_five++;
     const wasHeld = !!(this.controller.hold || this.controller.holdExpired);
@@ -2065,7 +2204,6 @@ export class VoiceBridge {
       transcript: text,
       preserve_hold: preserveRoutingHold,
     });
-    const turn = classifyRecipientTurn(text, { overlapped: this.overlapped });
     const playedRequest = this.context.latest_played_task_request;
     const afterTaskPlayback =
       !!playedRequest &&
@@ -2101,6 +2239,13 @@ export class VoiceBridge {
     const expiredHoldRepeated =
       this.controller.holdExpired && turn.kind === "hold_request";
     if (!listening) {
+      if (
+        this.context.dialogue_candidate_observed &&
+        !this.controller.hold &&
+        !this.controller.menu?.isIvr &&
+        declinesEmail(text)
+      )
+        this.recipientDeclinedEmail = true;
       this.silence.activity();
       this.context.recipient_heard = true;
       this.controller.event({ type: "recipient_answer" });
@@ -2228,10 +2373,14 @@ export class VoiceBridge {
             dynamic_variables: {
               outbound_mode: "true",
               outbound_language: this.context.language,
-              outbound_task: composeOutboundTask(this.context.instructions, {
-                systemInitialAck: this.env.OUTBOUND_INITIAL_ACK === "true",
-                routingPolicy: this.context.routing_policy,
-              }) + (this.ownerClarification ? "\n" + clarificationInstructions : ""),
+              outbound_task:
+                composeOutboundTask(this.context.instructions, {
+                  systemInitialAck: this.env.OUTBOUND_INITIAL_ACK === "true",
+                  routingPolicy: this.context.routing_policy,
+                }) +
+                (this.ownerClarification
+                  ? "\n" + clarificationInstructions
+                  : ""),
               outbound_request_id: this.context.request_id,
             },
           },
@@ -2248,11 +2397,18 @@ export class VoiceBridge {
             }),
           );
       }, 5000);
-    this.voice.addEventListener("message", (e) =>
-      this.onVoice(JSON.parse(e.data)).catch(() =>
-        this.fail("voice_event_failed"),
-      ),
-    );
+    this.voice.addEventListener("message", (event) => {
+      let frame;
+      try {
+        frame = JSON.parse(event.data);
+      } catch {
+        this.background(this.fail("voice_invalid_frame"));
+        return;
+      }
+      this.background(
+        this.onVoice(frame).catch(() => this.fail("voice_event_failed")),
+      );
+    });
     this.voice.addEventListener("close", () => {
       if (!this.ended) this.fail("voice_disconnected");
     });
@@ -2378,7 +2534,12 @@ export class VoiceBridge {
     this.deadline = setTimeout(() => this.fail("media_deadline"), 330000);
   }
   sendMedia(frame) {
-    if (!this.ended && !this.streamingStopped && this.media?.readyState === 1)
+    if (
+      !this.ended &&
+      (!this.failing || frame.event === "clear") &&
+      !this.streamingStopped &&
+      this.media?.readyState === 1
+    )
       this.media.send(JSON.stringify(frame));
   }
   async onMedia(frame) {
@@ -2420,7 +2581,6 @@ export class VoiceBridge {
       if (this.lastChunk !== undefined && sequence <= this.lastChunk) return;
       this.incoming.set(sequence, frame.media.payload);
       if (this.lastChunk === undefined) this.lastChunk = sequence - 1;
-      if (this.incoming.size > 10) throw Error("Input media gap");
       while (this.incoming.has(this.lastChunk + 1)) {
         this.lastChunk++;
         const bytes = Buffer.from(this.incoming.get(this.lastChunk), "base64");
@@ -2449,6 +2609,7 @@ export class VoiceBridge {
             throw Error("Voice startup exceeded");
         }
       }
+      if (this.incoming.size > 10) throw Error("Input media gap");
     } else if (frame.event === "mark") this.marks.acknowledge(frame.mark?.name);
     else if (frame.event === "stop") {
       this.streamingStopped = true;
@@ -2475,8 +2636,8 @@ export class VoiceBridge {
       this.encoder = new MuLawEncoder(rate);
       this.outputRate = rate;
       this.context.conversation_id = frame.session.conversation_id;
+      this.context.voice_session_started_at ??= this.now();
       await this.persist();
-      await this.bindConversation();
       for (const pcm of this.inputQueue ?? [])
         this.voice.send(
           JSON.stringify({
@@ -2488,6 +2649,7 @@ export class VoiceBridge {
       this.inputQueuedBytes = 0;
       this.voiceReady = true;
       this.voiceReadyResolve?.(true);
+      this.scheduleConversationMetadata();
     } else if (frame.type === "response.created") {
       if (this.responses.has(id)) return;
       for (const [previousId, previous] of this.responses)
@@ -2677,6 +2839,30 @@ export class VoiceBridge {
                 : speechViolation(response.text, { final: true })
             : null;
         if (violation) await this.rejectSpokenResponse(id, violation);
+        if (response.bytes && !response.suppressed) {
+          this.spellingPlan ??= spellingGroups(this.context.instructions ?? "");
+          const spelling = inspectSpellingGroup(
+            response.text,
+            this.spellingPlan,
+          );
+          if (spelling && this.recipientDeclinedEmail) {
+            await this.rejectSpokenResponse(id, "dictation_declined");
+          } else if (
+            spelling === "dictation_multiple_groups" ||
+            spelling === "dictation_unmatched_group"
+          ) {
+            await this.rejectSpokenResponse(id, spelling);
+          } else if (spelling === "single_group") {
+            // Do not play a second spelling block on the same recipient turn.
+            // Even provider retries with a different response ID must wait.
+            if (
+              !response.replyToTurn ||
+              response.replyToTurn === this.lastSpellingTurn
+            )
+              this.suppressCurrentResponse("dictation_wait_for_reply");
+            else response.spellingTurn = response.replyToTurn;
+          }
+        }
         const appointmentBlock =
           !response.suppressed && response.bytes
             ? appointmentMismatch(response.text, this.context.appointment_offer)
@@ -2876,7 +3062,13 @@ export class VoiceBridge {
         await this.fail("voice_conversation_ended");
         return;
       }
-      throw Error("Voice provider error");
+      const reason = {
+        rate_limit_exceeded: "voice_rate_limited",
+        session_expired: "voice_session_expired",
+      }[frame.error?.code];
+      await this.fail(
+        typeof reason === "string" ? reason : "voice_provider_error",
+      );
     }
   }
   async forwardInsight(request) {
@@ -2976,18 +3168,27 @@ export class VoiceBridge {
           : statusForEnd(payload, !!this.context.answered_at),
         Number.isFinite(duration) ? duration : undefined,
       );
-      if (this.context.failure === "ivr_transition_timeout")
+      if (this.context.failure)
         await this.env.DB.prepare(
           "UPDATE outbound_requests SET last_error = ? WHERE id = ? AND callback_token = ? AND telnyx_call_id = ? AND status = 'failed'",
         )
           .bind(
-            this.context.failure,
+            safeFailure(this.context.failure),
             this.context.request_id,
             this.context.callback_token,
             this.context.call_id,
           )
           .run();
+      this.context.end_reason = this.context.failure
+        ? safeFailure(this.context.failure)
+        : payload.hangup_source === "callee"
+          ? "remote_hangup"
+          : this.context.system_farewell_played
+            ? "controlled_farewell"
+            : "carrier_hangup";
       await this.recordEvent("hangup_completed", "call-termination", {
+        end_reason: this.context.end_reason,
+        duration_seconds: Number.isFinite(duration) ? duration : null,
         hangup_source: ["caller", "callee"].includes(payload.hangup_source)
           ? payload.hangup_source
           : "unknown",
@@ -3102,7 +3303,8 @@ export class VoiceBridge {
       this.cleanup();
       return;
     }
-    this.context.failure ??= reason;
+    this.context.failure ??= safeFailure(reason);
+    this.context.failure_at ??= this.now();
     if (this.controller) this.controller.closing = true;
     if (!this.context.call_id) {
       await this.persist();
@@ -3124,11 +3326,7 @@ export class VoiceBridge {
       }),
     ).toString("base64");
     await this.persist();
-    try {
-      await this.bindConversation(true);
-    } catch {
-      /* Closing must not depend on summary metadata availability. */
-    }
+    this.scheduleConversationMetadata(true);
     // This is an outbound-only Voice API call, never a TeXML/AI-managed call.
     if (this.voice?.readyState === 1) this.voice.close();
     if (this.media?.readyState === 1)

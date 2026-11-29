@@ -359,6 +359,7 @@ it("never hangs up before the actual current-stream playback mark, and never dia
       },
     },
   });
+  await f.b.metadataUpdate;
   expect(f.row.conversation_id).toBe("isolated-conversation");
   f.b.controller.event({ type: "input_audio_buffer.speech_stopped" });
   await f.b.onVoice({ type: "response.created", response: { id: "farewell" } });
@@ -3569,4 +3570,194 @@ it("ignores late provider conversation end after the call is already ended", asy
   await f.b.onVoice({ type: "error", error: { code: "conversation_ended" } });
   expect(f.b.context.failure).toBeUndefined();
   expect(f.network).toHaveLength(before);
+});
+
+it("preserves one stream identity across concurrent approved registrations", async () => {
+  const f = fixture();
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, () => f.register()),
+  );
+  const bodies = await Promise.all(responses.map((r) => r.json()));
+  expect(new Set(bodies.map((r) => r.payload.stream_url)).size).toBe(1);
+  expect(new Set(bodies.map((r) => r.payload.command_id))).toEqual(
+    new Set([rid]),
+  );
+  expect(f.network).toHaveLength(0);
+});
+
+it("reorders an arriving missing frame before calculating the outstanding gap", async () => {
+  const f = fixture();
+  await f.register();
+  f.env.EXTERNAL_STT = "true";
+  f.b.streamId = "synthetic";
+  const frame = (chunk: number) => ({
+    event: "media",
+    stream_id: "synthetic",
+    media: {
+      track: "inbound",
+      chunk,
+      payload: Buffer.alloc(160, chunk).toString("base64"),
+    },
+  });
+  await f.b.onMedia(frame(1));
+  for (let n = 3; n <= 12; n++) await f.b.onMedia(frame(n));
+  await f.b.onMedia(frame(2));
+  await f.b.onMedia(frame(2));
+  expect(f.b.sttQueue).toHaveLength(12 * 160);
+  expect(f.b.sttQueue.filter((_: number, i: number) => i % 160 === 0)).toEqual(
+    Array.from({ length: 12 }, (_, i) => i + 1),
+  );
+});
+
+it("keeps terminal voice reason across replay without copying provider text", async () => {
+  const f = fixture();
+  await f.register();
+  await f.b.bindCall("bound-call");
+  const updates: any[] = [];
+  const prepare = f.env.DB.prepare;
+  f.env.DB.prepare = (sql: string) => {
+    if (!sql.includes("SET last_error")) return prepare(sql);
+    return {
+      bind: (...args: any[]) => ({ run: async () => updates.push(args) }),
+    };
+  };
+  f.b.context.answered_at = new Date().toISOString();
+  await f.b.onVoice({
+    type: "error",
+    error: { code: "session_expired", message: "fixture text excluded" },
+  });
+  const e = {
+    id: crypto.randomUUID(),
+    event_type: "call.hangup",
+    occurred_at: new Date().toISOString(),
+    payload: {
+      call_control_id: "bound-call",
+      connection_id: f.env.VOICE_APP_ID,
+      hangup_source: "caller",
+      client_state: f.b.context.fallback_state,
+    },
+  };
+  await Promise.all([f.b.onWebhook(e), f.b.onWebhook(e)]);
+  expect(updates).toEqual([
+    ["voice_session_expired", rid, callback, "bound-call"],
+  ]);
+  expect(f.statuses.at(-1).fields.CallStatus).toBe("failed");
+  expect(JSON.stringify([...f.storage.data.values()])).not.toContain(
+    "fixture text excluded",
+  );
+});
+
+it("stops prewarm on insufficient or unverified prepaid credit, and retries only a transient balance read", async () => {
+  for (const [balance, err] of [
+    ["0.00", "provider_insufficient_credit"],
+    ["-0.08", "provider_insufficient_credit"],
+    [null, "credit_check_unavailable"],
+  ]) {
+    let reads = 0;
+    const f = fixture(async (url: string) => {
+      expect(url).toBe("https://api.telnyx.com/v2/balance");
+      if (!reads++) return new Response(null, { status: 503 });
+      return Response.json({ data: { available_credit: balance } });
+    });
+    Object.assign(f.env, {
+      OUTBOUND_PREPAID_CREDIT_CHECK: "true",
+      PREWARM_BEFORE_DIAL: "true",
+    });
+    await expect(f.register()).rejects.toThrow(err!);
+    expect(reads).toBe(2);
+  }
+});
+
+it("rejects a mismatched assistant model and insufficient AI session headroom before opening sockets", async () => {
+  for (const override of [
+    { OUTBOUND_EXPECTED_MODEL: "different" },
+    { OUTBOUND_REQUIRE_SESSION_HEADROOM: "true" },
+  ]) {
+    let reads = 0;
+    const f = fixture(async () => {
+      reads++;
+      return Response.json({
+        version_id: "v",
+        model: "verified",
+        greeting: "",
+        tools: [],
+        telephony_settings: { time_limit_secs: 300 },
+      });
+    });
+    Object.assign(f.env, {
+      PREWARM_BEFORE_DIAL: "true",
+      OUTBOUND_ASSISTANT_VERSION: "v",
+      ...override,
+    });
+    await expect(f.register()).rejects.toThrow("Assistant configuration drift");
+    expect(reads).toBe(1);
+  }
+});
+
+it("marks the session ready and retains its call identity while the optional metadata service is unavailable", async () => {
+  const f = fixture();
+  await f.register();
+  await f.b.bindCall("bound-call");
+  let rejectWrite!: (e: Error) => void;
+  const metadata = new Promise((_, reject) => {
+    rejectWrite = reject;
+  });
+  const backgroundFailure = vi.fn();
+  f.b.providerFetch = () => metadata;
+  f.b.background = (operation: Promise<unknown>) =>
+    operation.catch(backgroundFailure);
+  f.b.voice = new Socket();
+  f.b.inputQueue = [Buffer.alloc(320)];
+  await f.b.onVoice({
+    type: "session.created",
+    session: {
+      conversation_id: "lab-conversation",
+      audio: {
+        input: { format: { rate: 8000 } },
+        output: { format: { rate: 16000 } },
+      },
+    },
+  });
+  expect(f.b.voiceReady).toBe(true);
+  expect(f.b.voice.frames.map((entry: any) => entry.type)).toEqual([
+    "input_audio_buffer.append",
+  ]);
+  rejectWrite(Error("synthetic metadata outage"));
+  await f.b.metadataUpdate.catch(() => {});
+  expect(f.row.conversation_id).toBe("lab-conversation");
+  expect(backgroundFailure).not.toHaveBeenCalled();
+  expect(f.b.context.failure).toBeUndefined();
+});
+
+it("closes a late STT upgrade if the parallel prewarm already ended", async () => {
+  let finish!: (r: unknown) => void;
+  const late = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const f = fixture(() => late);
+  const socket = new Socket();
+  const pending = f.b.openStt();
+  f.b.ended = true;
+  f.b.cleanup();
+  finish({ status: 101, webSocket: socket });
+  await pending;
+  expect(socket.readyState).toBe(3);
+  expect(f.b.sttKeepAlive).toBeUndefined();
+});
+
+it("reserves the goodbye margin only when the recipient is quiet and owes no answer", async () => {
+  const f = await dialogueFixture();
+  f.b.context.answered_at = new Date(f.b.now() - 286000).toISOString();
+  f.b.controller.lastSpeechEnd = f.b.now() - 2000;
+  const stop = vi.spyOn(f.b, "requestControlledStop");
+  f.b.controller.assistantQuestionPending = true;
+  await f.b.checkDialogue();
+  expect(stop).not.toHaveBeenCalledWith("call_duration_limit");
+  f.b.controller.assistantQuestionPending = false;
+  f.b.turnOpen = true;
+  await f.b.checkDialogue();
+  expect(stop).not.toHaveBeenCalledWith("call_duration_limit");
+  f.b.turnOpen = false;
+  await f.b.checkDialogue();
+  expect(stop).toHaveBeenCalledWith("call_duration_limit");
 });

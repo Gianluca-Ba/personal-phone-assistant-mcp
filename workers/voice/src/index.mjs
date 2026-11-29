@@ -1,4 +1,5 @@
 import { routeOwnerPanel } from "./owner-panel.mjs";
+import { mediaFailure, PreflightError } from "./transport-health.mjs";
 import { probePreflight } from "./preflight-probe.mjs";
 import { VoiceBridge } from "./bridge.mjs";
 import {
@@ -29,7 +30,10 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/owner/calls/"))
-      return (await routeOwnerPanel(request, env)) ?? reply({ error: "Not found" }, 404);
+      return (
+        (await routeOwnerPanel(request, env)) ??
+        reply({ error: "Not found" }, 404)
+      );
     if (request.method === "GET" && url.pathname === "/health")
       return reply({
         service: "outbound-voice-control",
@@ -202,7 +206,10 @@ export class VoiceSession {
     const url = new URL(request.url);
     try {
       if (url.pathname.startsWith("/owner/calls/"))
-        return (await routeOwnerPanel(request, this.env, this)) ?? reply({ error: "Not found" }, 404);
+        return (
+          (await routeOwnerPanel(request, this.env, this)) ??
+          reply({ error: "Not found" }, 404)
+        );
       if (
         url.pathname === "/diagnostics/preflight" &&
         request.method === "POST" &&
@@ -339,7 +346,7 @@ export class VoiceSession {
         try {
           void this.bridge
             .onMedia(JSON.parse(event.data))
-            .catch(() => this.bridge.fail("media_event_failed"));
+            .catch((error) => this.bridge.fail(mediaFailure(error)));
         } catch {
           void this.bridge.fail("invalid_media_json");
         }
@@ -366,11 +373,12 @@ export class VoiceSession {
         ? this.bridge.preflightStage
         : "request_validation";
       // Only fixed categories: never log bodies, URLs, phone numbers, IDs or credentials.
-      const category = ["TypeError", "TimeoutError", "AbortError"].includes(
-        error?.name,
-      )
-        ? error.name
-        : "Error";
+      const category =
+        error instanceof PreflightError
+          ? error.code
+          : ["TypeError", "TimeoutError", "AbortError"].includes(error?.name)
+            ? error.name
+            : "Error";
       console.warn(
         JSON.stringify({ event: "voice_operation_failed", stage, category }),
       );
@@ -384,7 +392,10 @@ export class VoiceSession {
       return reply(
         {
           error: "Voice operation unavailable",
-          code: "VOICE_OPERATION_FAILED",
+          code:
+            error instanceof PreflightError
+              ? error.code
+              : "VOICE_OPERATION_FAILED",
           stage,
         },
         503,
