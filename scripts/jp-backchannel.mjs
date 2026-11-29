@@ -7,6 +7,9 @@ export const normalizeJapaneseTurn = (text) =>
     .trim();
 
 export const isBackchannel = (text) =>
+  /^(?:uh[- ]?huh|mm[- ]?hmm|capisco)[.,!\s]*$/i.test(
+    normalizeJapaneseTurn(text),
+  ) ||
   /^(?:あ[、,\s]+)?(?:(?:はい|はーい|ええ|ええー|うん|そうですね|なるほど)[。、,!！\s]*){1,3}$/.test(
     normalizeJapaneseTurn(text),
   );
@@ -34,11 +37,15 @@ export const isRecipientFarewell = (text) =>
 
 // Explicit conversational cues only. These do not authorize any action.
 const holdRequest =
-  /(?:少々|少し|しばらく|ちょっと|そのまま|このまま|一旦)?(?:お待ち(?:ください|下さい|いただ|頂|願)|待って(?:ください|下さい|いただ|頂)|待ちください)|保留(?:に|で|と)|please\s+(?:hold|wait)/i;
+  /(?:少々|少し|しばらく|ちょっと|そのまま|このまま|一旦)?(?:お待ち(?:ください|下さい|いただ|頂|願)|待って(?:ください|下さい|いただ|頂)|待ちください)|保留(?:に|で|と)/;
+// Complete conversational requests. A quoted instruction, negation or an
+// invitation to visit a waiting room must not start a telephone hold.
+const spokenHold =
+  /^(?:(?:please (?:hold(?: the line)?|wait)(?: (?:a moment|while (?:I|we) (?:check|transfer you)))?|one moment(?: please)?|let me check|(?:attenda|aspetti)(?: un (?:momento|attimo))?(?: in linea)?|un (?:momento|attimo)(?: che (?:controllo|verifico))?|resti in linea)(?:,? (?:please|per favore|grazie))?)[.,!\s]*$/i;
 const holdNegation =
   /待(?:た|つ|って|ち)[^。！？]{0,30}(?:必要は(?:ありま|ございま)せん|必要(?:が|は)ない|不要|なくて(?:も|結構)|(?:いただか|頂か)なくて)/;
 const holdReturn =
-  /お待たせ(?:しました|いたしました|致しました)|お待ち(?:どうさま|どおさま)|確認(?:できました|が取れました)|もしもし|お電話ありがとうございます(?:[。.!！、,\s]|$)|(?:Apple|アップル)(?:Store|ストア)?[、,\s]*(?:川崎|カワサキ|kawasaki|銀座|ギンザ|ginza|丸の内|マルノウチ|marunouchi|渋谷|シブヤ|shibuya|表参道|オモテサンドウ|omotesando)(?:店|ストア)?(?:店舗案内)?(?:[、,\s]|の.{1,12})?(?:です|でございます)|thank you for (?:holding|waiting)/i;
+  /お待たせ(?:しました|いたしました|致しました)|お待ち(?:どうさま|どおさま)|確認(?:できました|が取れました)|もしもし|お電話ありがとうございます(?:[。.!！、,\s]|$)|(?:Apple|アップル)(?:Store|ストア)?[、,\s]*(?:川崎|カワサキ|kawasaki|銀座|ギンザ|ginza|丸の内|マルノウチ|marunouchi|渋谷|シブヤ|shibuya|表参道|オモテサンドウ|omotesando)(?:店|ストア)?(?:店舗案内)?(?:[、,\s]|の.{1,12})?(?:です|でございます)|thank you for (?:holding|waiting)|^grazie per (?:l[’']attesa|aver atteso)(?:[.,!\s]|$)/i;
 // A direct first-person checking commitment commonly precedes a silent hold.
 // Require the affirmative commitment at the end, never a question or a quote.
 const verificationPause =
@@ -68,21 +75,20 @@ export const isRoutingHold = (text) => {
 };
 export const isHoldRequest = (text) => {
   const value = normalizeJapaneseTurn(text);
-  const implicit =
-    !/[「」『』“”"]/.test(value) && verificationPause.test(value);
+  if (/[「」『』“”"]/.test(value) || holdNegation.test(value)) return false;
+  const implicit = verificationPause.test(value);
   // Observed Nova finals can lose the last い or corrupt くださいませ.
   // Preserve a bounded requested hold, never infer task completion from it.
   const incompleteWait =
-    !/[「」『』“”"]/.test(value) &&
-    /(?:お待ち|待って)くださ[。、.!！\s]*$|^少々お待ちくいませ[。、.!！\s]*$/.test(
+    /(?:お待ち|待って)くださ[。、.!！\s]*$|^(?:はい[、,\s]*)?(?:少々|少し|しばらく)[、,\s]*お待ち(?:くいませ|くだい(?:ませ)?)[。、.!！\s]*$/.test(
       value,
     );
   return (
-    (holdRequest.test(value) ||
-      implicit ||
-      incompleteWait ||
-      isRoutingHold(value)) &&
-    !holdNegation.test(value)
+    holdRequest.test(value) ||
+    spokenHold.test(value) ||
+    implicit ||
+    incompleteWait ||
+    isRoutingHold(value)
   );
 };
 export const isHoldReturn = (text) => {

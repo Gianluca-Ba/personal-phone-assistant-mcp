@@ -10,6 +10,9 @@ export function isHoldAnnouncement(value) {
   const s = String(value ?? "").normalize("NFKC");
   return (
     isHoldFiller(s) ||
+    /your call is important|all (?:our )?(?:agents|operators) are busy|tutti gli operatori sono occupati|(?:visita|visiti) il nostro sito/i.test(
+      s,
+    ) ||
     /ヨドバシ(?:ドットコム|ドットコム|\.com)|インターネット|通販サイト|オンライン(?:ストア|ショップ)|店舗受[け取]*取(?:り)?サービス|ぜひご利用|在庫(?:状況|情報).{0,40}(?:お店ごと|店舗ごと|リアルタイム)|在庫のある商品を.{0,50}(?:ご用意|用意|お受け取り)|本日も.{0,60}ありがとうございます|お電話(?:を|いただき|いただきまして)?ありがとうございます|品質向上|通話.{0,20}録音/i.test(
       s,
     )
@@ -72,6 +75,14 @@ export function holdReturnText(value) {
   // new staff speech. Never pass the preceding advertisement as an answer.
   const marker =
     /お待たせ(?:いた)?しました|お待ち(?:どうさま|どおさま)|(?:お)?電話(?:を)?代わりました|[^。！？]{1,25}と申します|ご用件|どのような|もしもし|確認(?:できました|が取れました)(?!ら|なら)/g;
+  if (
+    /^(?:thank you for (?:holding|waiting)|grazie per (?:l[’']attesa|aver atteso))(?:[.,!\s]|$)/i.test(
+      s,
+    ) &&
+    !isHoldAnnouncement(s) &&
+    !isHoldRequest(s)
+  )
+    return s;
   const matches = [...s.matchAll(marker)];
   for (const m of matches.reverse()) {
     const tail = s.slice(m.index).trim();

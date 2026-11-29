@@ -202,14 +202,30 @@ const interruption =
 
 export function classifyRecipientTurn(text, { overlapped = false } = {}) {
   const value = normalizeJapaneseTurn(text);
+  if (
+    /^(?:えー(?:と|っと)|えっと|あの[ー〜]|uh+|um+|erm|ehm+|mmm+)[。、,.…\s]*$/i.test(
+      value,
+    )
+  )
+    return { kind: "hesitation", interrupt: false };
   if (isHoldRequest(value)) return { kind: "hold_request", interrupt: true };
   if (isHoldReturn(value)) return { kind: "hold_return", interrupt: true };
   if (isBackchannel(value))
     return { kind: overlapped ? "backchannel" : "speech", interrupt: false };
-  if (interruption.test(value))
+  if (
+    interruption.test(value) ||
+    /^(?:excuse me|sorry,? (?:but|that|I)|no,|stop|scusi|mi scusi|no,? aspetti|volevo (?:dire|chiedere))\b/i.test(
+      value,
+    )
+  )
     return { kind: "interruption", interrupt: true };
   return { kind: "speech", interrupt: false };
 }
+export const isNoiseAnnotation = (text) =>
+  /^(?:\[(?:noise|background noise|rumore|雑音|環境音|music|hold music|保留音|silence)\]|\((?:noise|rumore|雑音|music|silence)\))[.。\s]*$/i.test(
+    normalizeJapaneseTurn(text),
+  );
+
 export const genuineInterruption = (text) =>
   classifyRecipientTurn(text).interrupt;
 
