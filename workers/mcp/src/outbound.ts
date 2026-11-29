@@ -91,6 +91,18 @@ function approvalTtl(env: OutboundEnv): number {
     fail("INVALID_APPROVAL_TTL");
   return minutes * 60000;
 }
+const preflightRejection = z
+  .object({
+    id: z.string().uuid(),
+    status: z.literal("not_dispatched"),
+    phase: z.literal("voice_preflight"),
+    code: z.enum([
+      "provider_insufficient_credit",
+      "credit_check_unavailable",
+      "voice_controller_unavailable",
+    ]),
+  })
+  .strict();
 export class OutboundGate extends DurableObject<OutboundEnv> {
   private authorize(p: Principal, scope: string) {
     if (
@@ -362,6 +374,7 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       });
     });
     await this.audit("SUBMITTING");
+    let preflightReason: string | undefined;
     try {
       const response = await this.env.PHONE_API.fetch(
         `${production}/outbound/requests/${s.id}/approve`,
@@ -371,32 +384,49 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
           headers: {
             Authorization: `Bearer ${this.env.OUTBOUND_APPROVAL_SECRET}`,
           },
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(45000),
         },
       );
-      if (!response.ok) throw new Error("upstream");
-      const accepted = z
-        .object({
-          id: z.string().uuid(),
-          status: z.literal("dialing"),
-          destination_number: number,
-        })
-        .parse(await response.json());
-      if (accepted.id !== s.id || accepted.destination_number !== s.destination)
-        throw new Error("upstream mismatch");
-      await this.ctx.storage.put("execution", { id: s.id, state: "submitted" });
-      await this.ctx.storage.put("snapshot", {
-        ...s,
-        state: "submitted",
-        attempted_at: Date.now(),
+      // The trusted Phone service binding emits this receipt only before its
+      // single provider POST. Independently corroborate its exact primary row.
+      if (response.status === 503) {
+        const refusal = preflightRejection.parse(await response.json());
+        if (refusal.id !== s.id) throw new Error("preflight receipt mismatch");
+        const evidence = await this.env.DB.withSession("first-primary")
+          .prepare(
+            "SELECT id FROM outbound_requests WHERE id=? AND status='failed' AND last_error=? AND completed_at IS NOT NULL AND telnyx_call_id IS NULL AND answered_at IS NULL",
+          )
+          .bind(s.id, refusal.code)
+          .first();
+        if (!evidence) throw new Error("preflight state mismatch");
+        preflightReason = refusal.code;
+      } else {
+        if (!response.ok) throw new Error("upstream");
+        const accepted = z
+          .object({
+            id: z.string().uuid(),
+            status: z.literal("dialing"),
+            destination_number: number,
+          })
+          .parse(await response.json());
+        if (
+          accepted.id !== s.id ||
+          accepted.destination_number !== s.destination
+        )
+          throw new Error("upstream mismatch");
+      }
+      const state = preflightReason ? "not_dispatched" : "submitted";
+      await this.ctx.storage.transaction(async (storage) => {
+        await storage.put("execution", { id: s.id, state });
+        await storage.put("snapshot", {
+          ...s,
+          state,
+          attempted_at: Date.now(),
+        });
       });
-      await this.audit("SUBMITTED");
-      return {
-        id: s.id,
-        state: "submitted",
-        message:
-          "Approval submitted. Read get_outbound_status for the actual call outcome.",
-      };
+      await this.audit(
+        preflightReason ? "PREFLIGHT_NOT_DISPATCHED" : "SUBMITTED",
+      );
     } catch {
       await this.ctx.storage.put("execution", { id: s.id, state: "unknown" });
       await this.ctx.storage.put("snapshot", {
@@ -407,6 +437,14 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       await this.audit("OUTCOME_UNKNOWN");
       fail("APPROVAL_OUTCOME_UNKNOWN_DO_NOT_RETRY");
     }
+    if (preflightReason)
+      fail("APPROVAL_NOT_DISPATCHED_" + preflightReason.toUpperCase());
+    return {
+      id: s.id,
+      state: "submitted",
+      message:
+        "Approval submitted. Read get_outbound_status for the actual call outcome.",
+    };
   }
   async status(p: Principal) {
     this.authorize(p, "calls:read");

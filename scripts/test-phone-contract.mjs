@@ -22,7 +22,12 @@ const temp = mkdtempSync(resolve(".wrangler/phone-contract-"));
 const guard = `const fetch = async (url, options) => {
  if (new URL(url).hostname !== 'api.telnyx.com') throw new Error('NETWORK_DISABLED');
  if (options?.method !== 'POST') throw new Error('NETWORK_DISABLED');
- if(new URL(url).pathname === '/v2/calls') {const payload=JSON.parse(options.body);if(!payload.connection_id||payload.time_limit_secs!==300)throw new Error('INVALID_GUARDED_PAYLOAD');return Response.json({data:{call_control_id:'local-test-call'}})}
+ if(new URL(url).pathname === '/v2/calls') {
+   const payload=JSON.parse(options.body);
+   if(!payload.connection_id||payload.time_limit_secs!==300)throw new Error('INVALID_GUARDED_PAYLOAD');
+   if(payload.to==='+12025550101')throw new Error('fetch failed');
+   return Response.json({data:{call_control_id:'local-test-call'}});
+ }
  return Response.json({call_sid:'local-test-call'});
 };\n`;
 writeFileSync(
@@ -32,7 +37,7 @@ writeFileSync(
 );
 writeFileSync(
   join(temp, "voice.mjs"),
-  `export default {async fetch(request){const b=await request.json();if(b.destination==="+819099999999")return Response.json({error:"unavailable"},{status:503});return Response.json({endpoint:"https://api.telnyx.com/v2/calls",payload:{from:b.from,to:b.destination,command_id:b.request_id,time_limit_secs:300,connection_id:"local-app",stream_url:"wss://local.invalid"}})}}`,
+  `export default {async fetch(request){const b=await request.json();if(b.destination==="+12025550100")return Response.json({code:"provider_insufficient_credit"},{status:503});if(b.destination==="+819099999999")return Response.json({error:"unavailable"},{status:503});return Response.json({endpoint:"https://api.telnyx.com/v2/calls",payload:{from:b.from,to:b.destination,command_id:b.request_id,time_limit_secs:300,connection_id:"local-app",stream_url:"wss://local.invalid"}})}}`,
 );
 const harness = createTestHarness({
   workers: [
@@ -225,6 +230,21 @@ try {
   eq((await row(second)).status, "failed");
   eq((await row(second)).last_error, "busy");
   if (guarded) {
+    const noCredit = await create("+12025550100");
+    const noCreditApproval = await call(
+      "/outbound/requests/" + noCredit + "/approve",
+      {},
+      "test-only-approval-secret-32-characters",
+    );
+    eq(noCreditApproval.status, 503);
+    eq(await noCreditApproval.json(), {
+      id: noCredit,
+      status: "not_dispatched",
+      phase: "voice_preflight",
+      code: "provider_insufficient_credit",
+    });
+    eq((await row(noCredit)).telnyx_call_id, null);
+    eq((await row(noCredit)).last_error, "provider_insufficient_credit");
     const rejected = await create("+819099999999");
     const result = await call(
       "/outbound/requests/" + rejected + "/approve",
@@ -232,8 +252,27 @@ try {
       "test-only-approval-secret-32-characters",
     );
     eq(result.status, 503);
+    eq(await result.json(), {
+      id: rejected,
+      status: "not_dispatched",
+      phase: "voice_preflight",
+      code: "voice_controller_unavailable",
+    });
     eq((await row(rejected)).status, "failed");
     eq((await row(rejected)).last_error, "voice_controller_unavailable");
+    const ambiguous = await create("+12025550101");
+    const approveAmbiguous = () =>
+      call(
+        "/outbound/requests/" + ambiguous + "/approve",
+        {},
+        "test-only-approval-secret-32-characters",
+      );
+    const unknown = await approveAmbiguous();
+    eq(unknown.status, 202);
+    eq((await unknown.json()).status, "dispatch_unknown");
+    eq((await row(ambiguous)).status, "dialing");
+    eq((await row(ambiguous)).last_error, "fetch_failed");
+    eq((await approveAmbiguous()).status, 409);
   }
   console.log(
     JSON.stringify({

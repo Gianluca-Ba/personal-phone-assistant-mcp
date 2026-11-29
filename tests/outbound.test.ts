@@ -926,6 +926,43 @@ it("status reconciles submitted, calling and terminal states from D1 without exp
   }
 });
 
+it.each([
+  "provider_insufficient_credit",
+  "credit_check_unavailable",
+  "voice_controller_unavailable",
+  "wrong_id",
+  "unexpected_code",
+  "mismatched_row",
+])(
+  "accepts only a corroborated and bounded preflight receipt: %s",
+  async (reason) => {
+    const details = { ...input(), instructions: "MOCK_PREFLIGHT_" + reason };
+    const s = (await stub(
+      `create:owner:test-client:${details.request_key}`,
+      "real",
+    ).create(details, actor)) as Snapshot;
+    const g = stub(`approval:${s.id}`, "real"),
+      before = await stats();
+    const verified = [
+      "provider_insufficient_credit",
+      "credit_check_unavailable",
+      "voice_controller_unavailable",
+    ].includes(reason);
+    await expect(g.approve(approve(s), actor)).rejects.toThrow(
+      verified
+        ? "APPROVAL_NOT_DISPATCHED_" + reason.toUpperCase()
+        : "APPROVAL_OUTCOME_UNKNOWN_DO_NOT_RETRY",
+    );
+    expect(await g.status(actor)).toMatchObject({
+      control_state: verified ? "not_dispatched" : "unknown",
+    });
+    await expect(g.approve(approve(s), actor)).rejects.toThrow(
+      "ALREADY_SUBMITTED_OR_UNKNOWN",
+    );
+    expect((await stats()).approve - (before.approve ?? 0)).toBe(1);
+  },
+);
+
 it("a 202 dispatch_unknown response stays unknown and cannot be resubmitted", async () => {
   const details = {
     ...input(),

@@ -65,6 +65,33 @@ export default {
       )
         .bind(id)
         .first<{ instructions: string; destination_number: string }>();
+      if (row?.instructions.includes("MOCK_PREFLIGHT_")) {
+        let requestId = id,
+          code = "provider_insufficient_credit";
+        const reason = row.instructions.split("MOCK_PREFLIGHT_")[1];
+        if (reason === "wrong_id") requestId = crypto.randomUUID();
+        if (reason === "unexpected_code") code = "untrusted diagnostic";
+        if (
+          reason === "credit_check_unavailable" ||
+          reason === "voice_controller_unavailable"
+        )
+          code = reason;
+        if (reason !== "mismatched_row")
+          await env.DB.prepare(
+            "UPDATE outbound_requests SET status='failed', last_error=?, completed_at=CURRENT_TIMESTAMP WHERE id=?",
+          )
+            .bind(code, id)
+            .run();
+        return Response.json(
+          {
+            id: requestId,
+            status: "not_dispatched",
+            phase: "voice_preflight",
+            code,
+          },
+          { status: 503 },
+        );
+      }
       if (row?.instructions.includes("SIMULATE_UNKNOWN"))
         return new Response("Unknown", { status: 503 });
       await env.DB.prepare(
