@@ -10,7 +10,7 @@ Il 24 novembre una lettura ha restituito la richiesta di riconnessione dopo una 
 
 ## Riprodurre la verifica locale
 
-`npx vitest run tests/phase-a.test.ts tests/outbound.test.ts` verifica discovery, DCR, consenso, PKCE, protezioni HTTP, servizio MCP, revoca e rinnovi su workerd. Il nuovo caso esegue due consensi con lo stesso client e dimostra che il rinnovo di una sessione conservata riesce mentre l’altra deve tornare al consenso.
+`npx vitest run tests/phase-a.test.ts tests/outbound.test.ts tests/oauth-cimd-sessions.test.ts` verifica discovery, DCR, consenso, PKCE, protezioni HTTP, servizio MCP, revoca e rinnovi su workerd. Le prove DCR e CIMD eseguono due consensi con lo stesso client. Il rinnovo di una sessione conservata riesce mentre l’altra deve tornare al consenso. Per CIMD viene verificato anche che la sostituzione predefinita riguardi il callback scelto e lasci operativo l’altro redirect registrato.
 
 `node tests/oauth-browser.mjs` richiede OpenSSL, Playwright locale con Chromium e WebKit. Se Playwright è in un’installazione condivisa, indicarne la directory con `OAUTH_PLAYWRIGHT`. Sono disponibili anche `OAUTH_CHROMIUM` e `OAUTH_WEBKIT` per gli eseguibili locali. Il test serve in HTTPS su loopback il Worker workerd con KV e segreti sintetici, traduce soltanto l’origine TLS locale nell’issuer di test e prova fino allo scambio effettivo del codice. Verifica navigazione da tastiera, errore e riprova del segreto, riapertura del consenso dopo perdita del cookie su WebKit, caricamento, successo e callback in Chromium desktop e WebKit con dimensioni iPhone 13. Le immagini sono in `.wrangler/oauth-preview/`. È una prova su WebKit emulato, non su un dispositivo fisico.
 

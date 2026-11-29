@@ -440,7 +440,7 @@ it("keeps explicitly retained sessions isolated when one client instance needs f
     secret,
     first.clientId,
     undefined,
-    true,
+    { keepSessions: true },
   );
   const challenge = await mcp.fetch(resource, {
     method: "POST",

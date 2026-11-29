@@ -6,13 +6,13 @@ export async function login(
   secret: string,
   existingClientId?: string,
   exchangeVerifier?: string,
-  keepSessions = false,
+  options: { keepSessions?: boolean; redirectUri?: string } = {},
 ) {
   const issuer =
     "https://personal-phone-assistant-auth.barsaglini-gianluca.workers.dev";
   const resource =
     "https://personal-phone-assistant-mcp.barsaglini-gianluca.workers.dev/mcp";
-  const redirect = "https://client.example/callback";
+  const redirect = options.redirectUri ?? "https://client.example/callback";
   const meta = await (
     await auth.fetch(issuer + "/.well-known/oauth-authorization-server")
   ).json();
@@ -63,7 +63,7 @@ export async function login(
     body: new URLSearchParams({
       nonce,
       secret,
-      ...(keepSessions ? { keep_sessions: "yes" } : {}),
+      ...(options.keepSessions ? { keep_sessions: "yes" } : {}),
     }),
   });
   const code = new URL(approved.headers.get("location")).searchParams.get(
