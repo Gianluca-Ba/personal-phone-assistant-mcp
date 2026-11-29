@@ -38,3 +38,7 @@ node --env-file=.dev.vars.voice scripts/benchmark-realtime.mjs
 ```
 
 Use `VOICE_PROBE_INPUT=audio` on macOS for generated PCM, or `assistant_chat` to run the separate text-only provider diagnostic with an isolated conversation. Set `VOICE_PROBE_SCENARIO=corrected_time` for the synthetic scheduling correction. One run per fixture establishes compatibility at the time of the observation. It leaves distribution tails, naturalness and full-length calls unmeasured.
+
+## Temporary infrastructure
+
+After the virtual runs, a paginated account inventory contained zero assistants with the benchmark's name prefix. Six TeXML applications were created in the initial laboratory window of 07:59–08:11 JST. Each Telnyx application name and destination referred to a matching assistant ID. Across 55 audit entries in the surrounding 07:47–08:11 window, each ID had an assistant creation and deletion event and a corresponding application creation. The events omitted the assistant names. Reads of each assistant and its version history returned 404, and the matching conversation lookup and project-local experiment records yielded no identifier connecting the specific assistant to our benchmark. At inspection each application had zero assigned phone numbers and zero assistant default bindings. The six unattributed applications were left in place. The final harness explicitly creates its disposable assistants with an empty feature list and verifies the absence of a TeXML binding before any virtual session.
