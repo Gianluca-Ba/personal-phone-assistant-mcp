@@ -1,3 +1,9 @@
+import {
+  consentDocument,
+  errorDocument,
+  consentJs,
+  consentCss,
+} from "./consent-ui";
 import { OAuthStepUpState, stepUpKey } from "./step-up";
 export { OAuthStepUpState } from "./step-up";
 import {
@@ -48,7 +54,10 @@ const grantFailureReasons = new Map<string, ReadonlySet<string>>([
     "resource-indicator",
     new Set(["grant_audience_unbound", "legacy_grant_unbound"]),
   ],
-  ["token-exchange-callback", new Set(["scope_step_up_required"])],
+  [
+    "token-exchange-callback",
+    new Set(["scope_step_up_required", "owner_version_changed"]),
+  ],
 ]);
 const provider = new OAuthAuthorizationServer<Env>({
   issuer: ISSUER,
@@ -74,21 +83,29 @@ const provider = new OAuthAuthorizationServer<Env>({
     );
   },
   async tokenExchangeCallback(options) {
+    if (
+      !options.env.OWNER_TOKEN_VERSION ||
+      options.props?.version !== options.env.OWNER_TOKEN_VERSION
+    ) {
+      throw new OAuthError("invalid_grant", {
+        description: "Owner authorization has changed. Reconnect the app.",
+        internal: {
+          category: "token-exchange-callback",
+          reason: "owner_version_changed",
+        },
+      });
+    }
+    if (options.grantType !== "refresh_token") return;
     const key = await stepUpKey(
       options.userId,
       options.clientId,
       options.resource,
+      options.props?.consentSession,
     );
     const state = options.env.OAUTH_STEP_UP.get(
       options.env.OAUTH_STEP_UP.idFromName(key),
     );
-    if (options.grantType === "authorization_code") {
-      // A fresh owner consent has happened. Preserve only its approved scopes.
-      await state.clear();
-    } else if (
-      options.grantType === "refresh_token" &&
-      (await state.requiresConsent(options.scope))
-    ) {
+    if (await state.requiresConsent(options.scope)) {
       // SDK clients may refresh WITHOUT passing the requested step-up scopes.
       // A successful read-only refresh would cause a 403 retry loop. invalid_grant
       // makes the provider revoke this grant and the client open fresh consent.
@@ -103,14 +120,6 @@ const provider = new OAuthAuthorizationServer<Env>({
     }
   },
 });
-const escape = (v: string) =>
-  v.replace(
-    /[&<>"']/g,
-    (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        c
-      ]!,
-  );
 async function equal(a: string, b: string) {
   const digest = (s: string) =>
     crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
@@ -120,25 +129,50 @@ async function equal(a: string, b: string) {
     0
   );
 }
-function page(body: string, cookie?: string, redirectUri?: string) {
+function page(
+  html: string,
+  cookie?: string,
+  redirectUri?: string,
+  status = 200,
+) {
   const redirect = redirectUri ? new URL(redirectUri) : undefined;
   const redirectSource = redirect
     ? redirect.origin === "null"
       ? redirect.protocol
       : redirect.origin
     : "";
-  return new Response(
-    `<!doctype html><html lang="it"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Personal Phone Assistant</title><body><h1>Collega il tuo assistente telefonico</h1>${body}</body></html>`,
-    {
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "same-origin",
-        "X-Frame-Options": "DENY",
-        "Content-Security-Policy": `default-src 'none'; form-action 'self' ${redirectSource}; frame-ancestors 'none'; base-uri 'none'`,
-        ...(cookie ? { "Set-Cookie": cookie } : {}),
-      },
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "same-origin",
+      "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": `default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self' ${redirectSource}; frame-ancestors 'none'; base-uri 'none'`,
+      ...(cookie ? { "Set-Cookie": cookie } : {}),
     },
+  });
+}
+function consentError(
+  request: Request,
+  message: string,
+  status: number,
+  retryPassword = false,
+) {
+  if (request.headers.get("Accept") === "application/json")
+    return Response.json(
+      { message, retryPassword },
+      { status, headers: { "Cache-Control": "no-store" } },
+    );
+  const url = new URL(request.url);
+  // Native form POSTs to its original authorization URL. A fresh GET starts
+  // a new SDK consent transaction and never resubmits a password.
+  return page(
+    errorDocument(message, url.searchParams.has("client_id")),
+    undefined,
+    undefined,
+    status,
   );
 }
 async function authorize(request: Request, env: Env) {
@@ -147,7 +181,11 @@ async function authorize(request: Request, env: Env) {
     env.OWNER_LOGIN_SECRET.length < 32 ||
     !env.OWNER_TOKEN_VERSION
   )
-    return new Response("Owner authentication not configured", { status: 503 });
+    return consentError(
+      request,
+      "Servizio di accesso temporaneamente indisponibile.",
+      503,
+    );
   const oauth = provider.getOAuthApi(env);
   if (request.method === "GET") {
     let auth: AuthRequest;
@@ -157,16 +195,24 @@ async function authorize(request: Request, env: Env) {
       if (e instanceof AuthorizationError)
         return e.redirectTo
           ? Response.redirect(e.redirectTo, 302)
-          : new Response(e.description, { status: 400 });
+          : consentError(
+              request,
+              "Richiesta di collegamento non valida. Riparti dall’app.",
+              400,
+            );
       throw e;
     }
     if (auth.scope.some((s) => !scopes.includes(s)))
-      return new Response("Unsupported scope", { status: 400 });
+      return consentError(
+        request,
+        "Questa app ha richiesto un permesso sconosciuto.",
+        400,
+      );
     const consent = await oauth.beginConsent(auth);
     const nonce = consent.handle;
     const client = await oauth.describeConsent(auth);
     return page(
-      `<p>Client: ${escape(client.clientName)}</p><p>Destinazione dell’autorizzazione: <strong>${escape(client.redirectHost)}</strong></p><p>${client.clientDomain ? "Dominio verificato del client: " + escape(client.clientDomain) : "Il nome del client è dichiarato dal client e non è verificato."}</p>${client.redirectIsLoopback ? "<p>La destinazione è un’app locale: verifica quale applicazione stai autorizzando.</p>" : ""}<p>Permessi: ${escape(auth.scope.join(", "))}. calls:read consulta i dati privati; calls:write prepara richieste; calls:execute permette di richiedere la conferma per avviare una telefonata a pagamento. L’avvio richiede sempre un clic separato del proprietario.</p><form method="post"><input type="hidden" name="nonce" value="${nonce}"><label>Segreto proprietario <input type="password" name="secret" required autocomplete="current-password" maxlength="256"></label><button type="submit">Autorizza accesso</button></form>`,
+      consentDocument(client, auth.scope, nonce),
       consent.headers.get("Set-Cookie")!,
       auth.redirectUri,
     );
@@ -174,27 +220,51 @@ async function authorize(request: Request, env: Env) {
   if (request.method !== "POST")
     return new Response("Method not allowed", { status: 405 });
   if (request.headers.get("Origin") !== ISSUER)
-    return new Response("Forbidden", { status: 403 });
+    return consentError(
+      request,
+      "L’origine della richiesta non è valida. Riapri il collegamento dall’app.",
+      403,
+    );
   const limited = await env.LOGIN_LIMITER.limit({
     key: request.headers.get("CF-Connecting-IP") ?? "unknown",
   });
-  if (!limited.success) return new Response("Try again later", { status: 429 });
+  if (!limited.success)
+    return consentError(
+      request,
+      "Troppi tentativi. Attendi un minuto e riprova.",
+      429,
+    );
   if (Number(request.headers.get("Content-Length") ?? 0) > 4096)
-    return new Response("Too large", { status: 413 });
+    return consentError(
+      request,
+      "La richiesta è troppo grande. Riparti dall’app.",
+      413,
+    );
   const body = await request.text();
-  if (body.length > 4096) return new Response("Too large", { status: 413 });
+  if (body.length > 4096)
+    return consentError(
+      request,
+      "La richiesta è troppo grande. Riparti dall’app.",
+      413,
+    );
   const form = new URLSearchParams(body),
     nonce = form.get("nonce") ?? "";
   if (!(await equal(form.get("secret") ?? "", env.OWNER_LOGIN_SECRET)))
-    return new Response("Invalid credentials", { status: 403 });
+    return consentError(
+      request,
+      "Segreto proprietario errato. Controlla il valore e riprova.",
+      403,
+      true,
+    );
   let approved;
   try {
     approved = await oauth.approveConsent(request, nonce);
   } catch (error) {
     if (error instanceof AuthorizationError)
-      return new Response(
-        "Invalid consent: reload the authorization page and allow first-party cookies.",
-        { status: 403 },
+      return consentError(
+        request,
+        "La sessione di consenso è scaduta o manca il cookie. Consenti i cookie del sito e riprova.",
+        403,
       );
     throw error;
   }
@@ -203,22 +273,54 @@ async function authorize(request: Request, env: Env) {
     userId: "owner",
     metadata: {},
     scope: approved.request.scope,
-    props: { userId: "owner", version: env.OWNER_TOKEN_VERSION },
+    props: {
+      userId: "owner",
+      version: env.OWNER_TOKEN_VERSION,
+      consentSession: crypto.randomUUID(),
+    },
+    revokeExistingGrants: form.get("keep_sessions") !== "yes",
   });
   const headers = new Headers(approved.headers);
-  headers.set("Location", result.redirectTo);
   headers.set("Cache-Control", "no-store");
+  headers.set("Referrer-Policy", "no-referrer");
+  if (request.headers.get("Accept") === "application/json")
+    return Response.json({ redirectTo: result.redirectTo }, { headers });
+  headers.set("Location", result.redirectTo);
   return new Response(null, { status: 302, headers });
 }
 export class AuthServer extends WorkerEntrypoint<Env> {
   async fetch(request: Request) {
     try {
-      if (new URL(request.url).pathname === "/confirm")
+      const path = new URL(request.url).pathname;
+      if (
+        path === "/consent/appearance.css" ||
+        path === "/consent/interaction.js"
+      ) {
+        if (request.method !== "GET")
+          return new Response(null, { status: 405 });
+        const css = path.endsWith(".css");
+        return new Response(css ? consentCss : consentJs, {
+          headers: {
+            "Content-Type": css
+              ? "text/css; charset=utf-8"
+              : "text/javascript; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-cache",
+          },
+        });
+      }
+      if (path === "/confirm")
         return new Response("Web approval removed", { status: 410 });
-      return new URL(request.url).pathname === "/authorize"
+      return path === "/authorize"
         ? await authorize(request, this.env)
         : await provider.fetch(request, this.env, this.ctx);
     } catch {
+      if (new URL(request.url).pathname === "/authorize")
+        return consentError(
+          request,
+          "Il servizio di accesso è temporaneamente indisponibile. Riprova.",
+          503,
+        );
       return new Response("Authorization service unavailable", { status: 503 });
     }
   }
@@ -239,7 +341,12 @@ export class AuthServer extends WorkerEntrypoint<Env> {
     )
       throw new Error("INVALID_STEP_UP_SCOPES");
     if (scopes.every((s) => validated.scope.includes(s))) return;
-    const key = await stepUpKey(validated.userId, validated.clientId, resource);
+    const key = await stepUpKey(
+      validated.userId,
+      validated.clientId,
+      resource,
+      validated.props?.consentSession,
+    );
     await this.env.OAUTH_STEP_UP.get(
       this.env.OAUTH_STEP_UP.idFromName(key),
     ).requireConsent(scopes);

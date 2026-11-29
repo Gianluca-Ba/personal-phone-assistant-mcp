@@ -6,6 +6,7 @@ export async function login(
   secret: string,
   existingClientId?: string,
   exchangeVerifier?: string,
+  keepSessions = false,
 ) {
   const issuer =
     "https://personal-phone-assistant-auth.barsaglini-gianluca.workers.dev";
@@ -59,7 +60,11 @@ export async function login(
       Cookie: consent.headers.get("set-cookie")!.split(";")[0],
       "Content-Type": "application/x-www-form-urlencoded",
     },
-    body: new URLSearchParams({ nonce, secret }),
+    body: new URLSearchParams({
+      nonce,
+      secret,
+      ...(keepSessions ? { keep_sessions: "yes" } : {}),
+    }),
   });
   const code = new URL(approved.headers.get("location")).searchParams.get(
     "code",

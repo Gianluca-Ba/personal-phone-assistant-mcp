@@ -10,10 +10,19 @@ export class OAuthStepUpState extends DurableObject {
       )
     )
       throw new Error("INVALID_STEP_UP_SCOPES");
+    const expiresAt = Date.now() + 600000;
     await this.ctx.storage.put("pending", {
       scopes: [...new Set(scopes)],
-      expiresAt: Date.now() + 600000,
+      expiresAt,
     });
+    await this.ctx.storage.setAlarm(expiresAt);
+  }
+  async alarm() {
+    const pending = await this.ctx.storage.get<{ expiresAt: number }>(
+      "pending",
+    );
+    if (pending && pending.expiresAt <= Date.now())
+      await this.ctx.storage.delete("pending");
   }
   async requiresConsent(granted: string[]) {
     const pending = await this.ctx.storage.get<{
@@ -27,17 +36,19 @@ export class OAuthStepUpState extends DurableObject {
     }
     return pending.scopes.some((s) => !granted.includes(s));
   }
-  async clear() {
-    await this.ctx.storage.delete("pending");
-  }
 }
 export async function stepUpKey(
   userId: string,
   clientId: string,
   resource: string,
+  consentSession?: string,
 ) {
   const value = new TextEncoder().encode(
-    JSON.stringify([userId, clientId, resource]),
+    JSON.stringify(
+      consentSession
+        ? [userId, clientId, resource, consentSession]
+        : [userId, clientId, resource],
+    ),
   );
   const digest = await crypto.subtle.digest("SHA-256", value);
   return Array.from(new Uint8Array(digest), (b) =>

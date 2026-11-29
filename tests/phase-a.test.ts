@@ -432,6 +432,45 @@ it("distinguishes a replaced same-client grant from a rotated token", async () =
   expect((await refresh(current)).status).toBe(200);
 });
 
+it("keeps explicitly retained sessions isolated when one client instance needs fresh consent", async () => {
+  const first = await login(auth, "calls:read offline_access", secret);
+  const second = await login(
+    auth,
+    "calls:read offline_access",
+    secret,
+    first.clientId,
+    undefined,
+    true,
+  );
+  const challenge = await mcp.fetch(resource, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${first.access_token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "resolve_inbound_request", arguments: {} },
+    }),
+  });
+  expect(challenge.status).toBe(403);
+  const normal = await refresh(second);
+  expect(normal.status).toBe(200);
+  expect(await normal.json()).toMatchObject({
+    scope: "calls:read offline_access",
+    expires_in: 300,
+  });
+  const stepUp = await refresh(first);
+  expect(await stepUp.json()).toMatchObject({
+    error: "invalid_grant",
+    error_description:
+      "Fresh owner authorization is required for additional scopes",
+  });
+});
+
 it("reports intentional scope step-up as distinct from a failed renewal", async () => {
   const read = await login(auth, "calls:read offline_access", secret);
   const challenge = await mcp.fetch(resource, {
