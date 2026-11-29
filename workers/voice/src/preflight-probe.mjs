@@ -1,6 +1,7 @@
 // Authenticated ops-only probe: actual production credentials/runtime, synthetic D1,
 // and an explicit egress allowlist that cannot issue a phone API command.
 import { VoiceBridge } from "./bridge.mjs";
+import { PreflightError } from "./transport-health.mjs";
 export async function probePreflight(
   env,
   storage,
@@ -46,17 +47,23 @@ export async function probePreflight(
       providerFetch: async (url, init = {}) => {
         const u = new URL(url);
         const assistant = "/v2/ai/assistants/" + env.OUTBOUND_ASSISTANT_ID;
-        const stage =
-          u.pathname === assistant
-            ? "assistant"
-            : u.pathname === assistant + "/conversation"
-              ? "voice"
-              : u.pathname === "/v2/speech-to-text/transcription"
-                ? "stt"
-                : /^\/v2\/ai\/conversations\/[a-f0-9-]{36}$/.test(u.pathname) &&
-                    init.method === "PUT"
-                  ? "metadata"
-                  : null;
+        let stage;
+        if (
+          init.method === "PUT" &&
+          /^\/v2\/ai\/conversations\/[a-f0-9-]{36}$/.test(u.pathname)
+        ) {
+          stage = "metadata";
+        } else if ((init.method ?? "GET") === "GET") {
+          if (u.pathname === assistant) stage = "assistant";
+          else if (u.pathname === assistant + "/conversation") stage = "voice";
+          else if (u.pathname === "/v2/speech-to-text/transcription")
+            stage = "stt";
+          else if (
+            env.OUTBOUND_PREPAID_CREDIT_CHECK === "true" &&
+            u.pathname === "/v2/balance"
+          )
+            stage = "credit";
+        }
         if (u.origin !== "https://api.telnyx.com" || !stage)
           throw Error("PROBE_NETWORK_DENIED");
         try {
@@ -192,7 +199,12 @@ export async function probePreflight(
       ready: false,
       stage: bridge.preflightStage ?? null,
       failure: bridge.context?.failure ?? null,
-      category: e.name === "TypeError" ? "TypeError" : "preflight_error",
+      category:
+        e instanceof PreflightError
+          ? e.code
+          : e.name === "TypeError"
+            ? "TypeError"
+            : "preflight_error",
       events,
       real_calls: 0,
     };

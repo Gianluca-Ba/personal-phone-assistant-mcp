@@ -3791,3 +3791,35 @@ it("distinguishes signed carrier time limit from normal remote hangup, omitting 
     );
   }
 });
+
+it("exercises the prepaid read through the actual diagnostics entry point without exposing balance or dialing", async () => {
+  const { probePreflight } = await import(
+    new URL("../workers/voice/src/preflight-probe.mjs", import.meta.url).href
+  );
+  const f = fixture();
+  Object.assign(f.env, {
+    OUTBOUND_PREPAID_CREDIT_CHECK: "true",
+    PREWARM_BEFORE_DIAL: "true",
+  });
+  const read = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input, options) => {
+      expect(String(input)).toBe("https://api.telnyx.com/v2/balance");
+      expect(options?.method ?? "GET").toBe("GET");
+      return Response.json({ data: { available_credit: "-0.123456" } });
+    });
+  try {
+    const result = await probePreflight(f.env);
+    expect(result).toMatchObject({
+      status: 503,
+      ready: false,
+      real_calls: 0,
+      category: "provider_insufficient_credit",
+      events: [{ stage: "credit", status: 200 }],
+    });
+    expect(JSON.stringify(result)).not.toContain("-0.123456");
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    read.mockRestore();
+  }
+});
