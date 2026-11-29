@@ -42,7 +42,12 @@ import { CallController } from "../../../scripts/jp-call-controller.mjs";
 import { outboundRoutingPolicy } from "../../../scripts/jp-ivr-route.mjs";
 import { PlaybackMarks } from "../../../scripts/jp-playback-marks.mjs";
 import { decodeMuLaw, MuLawEncoder } from "./audio.mjs";
-import { dialPayload, taskFingerprint, statusForEnd } from "./contract.mjs";
+import {
+  dialPayload,
+  taskFingerprint,
+  statusForEnd,
+  carrierCause,
+} from "./contract.mjs";
 import { sha256, sameSecret, parseState } from "./security.mjs";
 import {
   readProvider,
@@ -663,6 +668,7 @@ export class VoiceBridge {
               ? "true"
               : "false",
             voice_stop_reason: this.context.stop_reason ?? "none",
+            voice_carrier_cause: this.context.carrier_cause ?? "pending",
             voice_end_reason: this.context.failure
               ? safeFailure(this.context.failure)
               : (this.context.end_reason ?? "in_progress"),
@@ -3202,30 +3208,42 @@ export class VoiceBridge {
             ),
           )
         : 0;
+      const cause = carrierCause(payload);
+      this.context.carrier_cause = cause;
+      // A specific carrier time limit is different from a model session error.
+      // Never infer either of them from elapsed time or free-form SIP text.
+      const failure = this.context.failure
+        ? safeFailure(this.context.failure)
+        : this.context.answered_at && ["time_limit", "timeout"].includes(cause)
+          ? "carrier_" + cause
+          : null;
+      const status = failure
+        ? "failed"
+        : statusForEnd(payload, !!this.context.answered_at);
+      this.context.end_reason =
+        failure ??
+        (!["unspecified", "normal_clearing"].includes(cause)
+          ? "carrier_" + cause
+          : payload.hangup_source === "callee"
+            ? "remote_hangup"
+            : this.context.system_farewell_played
+              ? "controlled_farewell"
+              : "carrier_hangup");
       await this.callback(
-        this.context.failure
-          ? "failed"
-          : statusForEnd(payload, !!this.context.answered_at),
+        status,
         Number.isFinite(duration) ? duration : undefined,
       );
-      if (this.context.failure)
+      if (status === "failed")
         await this.env.DB.prepare(
           "UPDATE outbound_requests SET last_error = ? WHERE id = ? AND callback_token = ? AND telnyx_call_id = ? AND status = 'failed'",
         )
           .bind(
-            safeFailure(this.context.failure),
+            this.context.end_reason,
             this.context.request_id,
             this.context.callback_token,
             this.context.call_id,
           )
           .run();
-      this.context.end_reason = this.context.failure
-        ? safeFailure(this.context.failure)
-        : payload.hangup_source === "callee"
-          ? "remote_hangup"
-          : this.context.system_farewell_played
-            ? "controlled_farewell"
-            : "carrier_hangup";
       await this.recordEvent("hangup_completed", "call-termination", {
         end_reason: this.context.end_reason,
         duration_seconds: Number.isFinite(duration) ? duration : null,

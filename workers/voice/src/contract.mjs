@@ -40,6 +40,22 @@ export function taskFingerprint(row) {
     }),
   );
 }
+const carrierCauses = new Set([
+  "call_rejected",
+  "normal_clearing",
+  "originator_cancel",
+  "timeout",
+  "time_limit",
+  "user_busy",
+  "not_found",
+  "no_answer",
+  "unspecified",
+]);
+export function carrierCause(payload) {
+  return carrierCauses.has(payload.hangup_cause)
+    ? payload.hangup_cause
+    : "unspecified";
+}
 export function statusForEnd(payload, answered) {
   if (answered) return "completed";
   const cause = payload.hangup_cause ?? "";

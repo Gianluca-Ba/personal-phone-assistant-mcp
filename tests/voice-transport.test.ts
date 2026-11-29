@@ -3761,3 +3761,33 @@ it("reserves the goodbye margin only when the recipient is quiet and owes no ans
   await f.b.checkDialogue();
   expect(stop).toHaveBeenCalledWith("call_duration_limit");
 });
+
+it("distinguishes signed carrier time limit from normal remote hangup, omitting arbitrary SIP text", async () => {
+  for (const [cause, reason, status] of [
+    ["time_limit", "carrier_time_limit", "failed"],
+    ["normal_clearing", "remote_hangup", "completed"],
+    ["arbitrary-text-from-carrier", "remote_hangup", "completed"],
+  ]) {
+    const f = fixture();
+    const { payload } = await (await f.register()).json();
+    await f.b.bindCall("bound-call");
+    f.b.context.answered_at = new Date().toISOString();
+    await f.b.onWebhook({
+      id: crypto.randomUUID(),
+      event_type: "call.hangup",
+      occurred_at: new Date().toISOString(),
+      payload: {
+        call_control_id: "bound-call",
+        connection_id: f.env.VOICE_APP_ID,
+        hangup_source: "callee",
+        hangup_cause: cause,
+        client_state: payload.client_state,
+      },
+    });
+    expect(f.statuses.at(-1).fields.CallStatus).toBe(status);
+    expect(f.b.context.end_reason).toBe(reason);
+    expect(JSON.stringify([...f.storage.data.values()])).not.toContain(
+      "arbitrary-text-from-carrier",
+    );
+  }
+});
