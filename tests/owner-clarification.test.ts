@@ -73,11 +73,69 @@ it("routes a real Voice tool event to the authenticated per-call panel and retur
   expect(JSON.parse(outputs[0].item.output).instruction).toContain(
     "Do not accept",
   );
+  expect(stage.fixture.b.modelMustRemainSilent()).toBe(true);
+  await stage.fixture.b.onVoice({
+    type: "response.tool_call.completed",
+    tool_call: { id: "different-provider-call" },
+    status: "success",
+  });
+  expect(stage.fixture.b.modelMustRemainSilent()).toBe(true);
+  await stage.fixture.b.onVoice({
+    type: "response.created",
+    response: { id: "before-ack" },
+  });
+  await stage.fixture.b.onVoice({
+    type: "response.tool_call.completed",
+    tool_call: { id: "question-1" },
+    status: "success",
+  });
   expect(stage.fixture.b.modelMustRemainSilent()).toBe(false);
+  expect(stage.fixture.b.responses.get("before-ack")?.suppressed).toBe(true);
   expect(
     stage.fixture.network.some((n: any) => n.url.endsWith("send_dtmf")),
   ).toBe(false);
 });
+it.each(["early_success", "failed_delivery", "missing_ack"])(
+  "keeps the call silent and closes through the controller on %s",
+  async (failure) => {
+    const { stage, get, answer } = await setup();
+    const task = stage.tool(
+      undefined,
+      { reason: "price_unclear" },
+      "provider-question",
+    );
+    const nonce = (await (await get()).text()).match(
+      /name="nonce" value="([a-f0-9-]+)"/,
+    )![1];
+    if (failure !== "early_success") {
+      expect((await answer(nonce)).status).toBe(303);
+      await task;
+    }
+    if (failure === "missing_ack") {
+      stage.fixture.advance(5001);
+      await stage.fixture.b.checkDialogue();
+    } else {
+      await stage.fixture.b.onVoice({
+        type: "response.tool_call.completed",
+        tool_call: { id: "provider-question" },
+        status: failure === "early_success" ? "success" : "failed",
+      });
+    }
+    await task;
+    expect((await answer(nonce)).status).toBe(410);
+    expect(stage.fixture.b.modelMustRemainSilent()).toBe(true);
+    expect(stage.fixture.b.context.controlled_close_requested).toBe(true);
+    expect(stage.fixture.b.controller.pending?.outcome).toBe(
+      "unable_to_proceed",
+    );
+    if (failure === "early_success")
+      expect(
+        stage.fixture.b.voice.frames.some(
+          (f: any) => f.item?.call_id === "provider-question",
+        ),
+      ).toBe(false);
+  },
+);
 it("rejects reader impersonation, request body injection, disabled staging and credential reuse", async () => {
   const { stage, get, auth } = await setup();
   expect((await get(stage.url, { Authorization: "" })).status).toBe(401);

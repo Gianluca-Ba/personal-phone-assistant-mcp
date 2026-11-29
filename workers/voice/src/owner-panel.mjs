@@ -97,7 +97,7 @@ export async function routeOwnerPanel(request, env, session = null) {
     ? `<p>${q.title}</p><p>Rispondi entro ${Math.max(0, Math.ceil((q.deadline - bridge.now()) / 1000))} secondi.</p>
     <form method="post"><input type="hidden" name="nonce" value="${q.nonce}"><button name="choice" value="clarify">${q.clarifyLabel}</button>
     <button name="choice" value="close">Concludi e lascia la questione aperta</button></form>`
-    : `<p>${!q ? "In ascolto di una domanda…" : q.status === "expired" ? "Tempo scaduto. L’assistente concluderà la chiamata." : "Scelta registrata."}</p>`;
+    : `<p>${!q ? "In ascolto di una domanda…" : q.status === "expired" ? "Tempo scaduto. L’assistente concluderà la chiamata." : q.status === "provider_closed" ? "Il canale vocale ha chiuso la domanda. L’assistente concluderà la chiamata." : "Scelta registrata."}</p>`;
   return response(
     `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     ${!q ? '<meta http-equiv="refresh" content="3">' : ""}<title>Decisione sulla chiamata</title>

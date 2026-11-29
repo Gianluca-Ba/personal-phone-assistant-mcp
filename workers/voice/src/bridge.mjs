@@ -257,10 +257,14 @@ export class VoiceBridge {
         !a.tools.some(
           (t) =>
             t.client_side_tool?.name ===
-            clarificationTool.client_side_tool.name,
+              clarificationTool.client_side_tool.name &&
+            Number.isInteger(t.timeout_ms) &&
+            t.timeout_ms >= clarificationTool.timeout_ms,
         )
       )
-        throw Error("Staging assistant missing owner clarification tool");
+        throw Error(
+          "Staging assistant owner clarification tool missing or timeout too short",
+        );
       let warmupDeadline;
       try {
         this.preflightStage = "provider_connections";
@@ -1966,11 +1970,7 @@ export class VoiceBridge {
       )
         ownerGate.finish("ended");
       if (ownerGate?.stopping && !this.context.controlled_close_requested)
-        this.requestControlledStop(
-          ownerGate.question.status === "expired"
-            ? "owner_decision_expired"
-            : "owner_requested_close",
-        );
+        this.requestControlledStop(ownerGate.stopReason);
       // Nova can leave the transfer announcement's turn open throughout hold
       // music. Energy alone does not make that stale announcement a new human
       // sentence. This exception is limited to an expired routing lease and a
@@ -2669,6 +2669,18 @@ export class VoiceBridge {
   }
   async onVoice(frame) {
     if (this.ended) return;
+    if (
+      frame.type === "response.tool_call.completed" &&
+      this.ownerClarification
+    ) {
+      this.ownerClarification.providerCompleted(frame);
+      if (
+        this.ownerClarification.stopping &&
+        !this.context.controlled_close_requested
+      )
+        this.requestControlledStop(this.ownerClarification.stopReason);
+      return;
+    }
     if (
       this.env.EXTERNAL_STT === "true" &&
       (frame.type.startsWith("input_audio_buffer.") ||

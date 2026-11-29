@@ -47,6 +47,7 @@ async function demo() {
         asked = true;
         void stage
           .tool()
+          .then(() => stage.acknowledgeToolOutput())
           .then(() =>
             console.log(
               "Risultato della prova:",

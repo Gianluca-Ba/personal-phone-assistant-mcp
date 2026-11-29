@@ -32,12 +32,16 @@ export class SyntheticCall extends DurableObject {
     if (!this.started && response.ok && request.method === "GET") {
       this.started = true;
       this.ctx.waitUntil(
-        stage.tool().then(() => {
-          this.result = b.ownerClarification.question?.status ?? "unavailable";
-          this.returnedToVoice = b.voice.frames.some(
-            (f) => f.item?.type === "function_call_output",
-          );
-        }),
+        stage
+          .tool()
+          .then(() => stage.acknowledgeToolOutput())
+          .then(() => {
+            this.result =
+              b.ownerClarification.question?.status ?? "unavailable";
+            this.returnedToVoice = b.voice.frames.some(
+              (f) => f.item?.type === "function_call_output",
+            );
+          }),
       );
     }
     const out = new Response(response.body, response);

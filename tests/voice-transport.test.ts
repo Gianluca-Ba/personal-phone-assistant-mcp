@@ -3694,6 +3694,38 @@ it("rejects a mismatched assistant model and insufficient AI session headroom be
   }
 });
 
+it("rejects a staging owner tool whose provider timeout expires before the owner panel", async () => {
+  const { clarificationTool, OwnerClarification } = await import(
+    new URL("../workers/voice/src/owner-clarification.mjs", import.meta.url)
+      .href
+  );
+  for (const duration of [undefined, 5000, "35000"]) {
+    const f = fixture(async () =>
+      Response.json({
+        greeting: "",
+        version_id: "v",
+        tools: [
+          {
+            ...clarificationTool,
+            timeout_ms: duration,
+            client_side_tool: {
+              ...clarificationTool.client_side_tool,
+              timeout_ms: 35000,
+            },
+          },
+        ],
+      }),
+    );
+    Object.assign(f.env, {
+      PREWARM_BEFORE_DIAL: "true",
+      OUTBOUND_ASSISTANT_VERSION: "v",
+    });
+    f.b.ownerClarification = new OwnerClarification(Date.now);
+    await expect(f.register()).rejects.toThrow("timeout too short");
+    expect(f.b.voice).toBeUndefined();
+  }
+});
+
 it("marks the session ready and retains its call identity while the optional metadata service is unavailable", async () => {
   const f = fixture();
   await f.register();

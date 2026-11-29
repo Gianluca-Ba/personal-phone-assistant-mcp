@@ -22,7 +22,7 @@ Apri l’indirizzo localhost stampato dal programma e accedi con utente `owner` 
 - Aggiungere lo schema esportato come `clarificationTool` da `workers/voice/src/owner-clarification.mjs` agli strumenti client della copia dell’assistente. Aggiornare anche il suo elenco di strumenti ammessi e includere la corrispondente `clarificationInstructions`. Puntare le variabili di staging all’ID/versione di questa copia. Il bridge aggiunge le istruzioni al task quando la modalità è attiva.
 - Aprire `/owner/calls/<request_id>` sull’origine di staging con l’ID della richiesta autorizzata. Il pannello identifica la chiamata tramite il namespace della sessione e interroga solo quella sessione. Il motivo è un valore da elenco chiuso. Nomi, numeri, trascrizioni e testo libero non transitano nel pannello.
 - La domanda è effimera, appartiene alla sessione vocale attiva e ha un identificatore monouso. Nessuna risposta viene conservata per successive chiamate. La perdita della sessione elimina la domanda e il normale percorso di chiusura per perdita del trasporto rimane attivo.
-- Prima di una finestra pilota, verificare con una sessione virtuale di provider che il modello scelga lo strumento e accetti la risposta entro il proprio timeout. La prova locale certifica l’integrazione applicativa con il trasporto simulato. Non misura la consegna o il timeout del provider. Il pannello funziona quando l’utente lo ha aperto: nessuna notifica push è configurata nel plugin ChatGPT.
+- Prima di una finestra pilota, verificare sul profilo destinato allo staging il timeout del tool e la consegna della scelta sul suo WebSocket. I risultati misurati sui profili temporanei sono riportati sotto. Il pannello funziona quando l’utente lo ha aperto: nessuna notifica push è configurata nel plugin ChatGPT.
 - Per il rollback, lasciare terminare le sessioni di staging, rimuovere `OWNER_CLARIFICATION_MODE` e ripristinare la versione del solo assistente di staging. Il routing di produzione non viene utilizzato nella prova.
 
 ## Prova HTTPS su Cloudflare
@@ -30,3 +30,27 @@ Apri l’indirizzo localhost stampato dal programma e accedi con utente `owner` 
 Con un solo account Wrangler già autorizzato, `node scripts/probe-owner-panel-edge.mjs --disposable` crea un Worker temporaneo con un namespace Durable Object dedicato. Il codice in `staging/owner-panel-worker.mjs` apre solo il pannello per tre chiamate artificiali. Il test genera password e ID effimeri, verifica i binding reali, esercita il form via HTTPS, verifica l'isolamento fra chiamate, il doppio invio, la scadenza e il risultato passato al gestore vocale sintetico. Al termine elimina il Worker e verifica l'assenza del suo namespace. Nessun binding a DB, KV, Worker telefonico o provider di produzione. Il prefisso casuale è `ppa-demo-`; in caso di interruzione esterna controllare il solo nome stampato dalla prova prima di rimuoverlo.
 
 Il 30 novembre 2026 la prova HTTPS è passata su Cloudflare. Il controllo da un altro origin ha restituito 403; due POST concorrenti hanno ricevuto 303 e 409; la risposta oltre 30 secondi ha ricevuto 410. Dopo la verifica non rimangono endpoint da usare in produzione. La demo locale resta riproducibile.
+
+## Verifica del tool sul WebSocket Telnyx
+
+Il 30 novembre 2026 il percorso `ask_owner_for_clarification` è stato provato con assistenti temporanei, voce attiva, registrazione disattivata e nessun routing telefonico. Il ricevente sintetico comunicava un prezzo ambiguo. Il processo ha scelto «chiedi il totale» attraverso il gestore di decisione del Worker dopo 5 o 25 secondi. Le risposte audio sono state contate in memoria e la domanda verificata nella trascrizione di uscita. Il form HTTPS è stato esercitato separatamente nella prova Cloudflare descritta sopra. Queste misure riguardano la sessione virtuale.
+
+| Modello Telnyx          | Ingresso                                | Lingua     | Scelte consegnate con domanda successiva |
+| ----------------------- | --------------------------------------- | ---------- | ---------------------------------------- |
+| `moonshotai/Kimi-K2.6`  | Testo come nello STT esterno del bridge | EN, IT, JA | 6/6, ciascuna lingua a 5 e 25 s          |
+| `google/gemma-4-31B-it` | Testo                                   | EN         | 2/2 a 5 e 25 s                           |
+| `zai-org/GLM-5.2`       | Testo                                   | EN         | 2/2 a 5 e 25 s, con parola di controllo  |
+| `zai-org/GLM-5.3-Flash` | Audio PCM16 sintetico, 8 kHz            | EN         | 2/2 a 5 e 25 s, con parola di controllo  |
+
+In queste dodici sessioni il provider ha emesso una sola invocazione corretta, la conferma del tool ID dopo l'invio della scelta e una domanda vocale sul totale. Nessuna risposta del modello è iniziata durante l'attesa. Nelle quattro prove GLM il modello ha anche pronunciato una parola casuale presente esclusivamente nel risultato del tool. Con Kimi in giapponese la risposta successiva alla scelta conteneva 114.480 byte di audio nel test a 5 s e 117.600 byte nel test a 25 s. La metrica linguistica è il riscontro di una domanda sul prezzo nella lingua richiesta. La naturalezza percepita non è stata valutata da un ascoltatore umano.
+
+**Scadenza del provider.** Con il timeout predefinito e 25 s di attesa, due sessioni GLM hanno riportato il tool completato e iniziato a rispondere prima che potesse arrivare la scelta. Anche lo stato `success` può comparire in questo caso. L'API ha conservato `timeout_ms: 35000` sulla definizione esterna del tool. Il preflight di staging ne verifica il valore prima del collegamento, lasciando 30 s all'utente. Il bridge accetta la ripresa dopo il completamento correlato alla scelta già inviata. Un completamento anticipato, fallito oppure un ack che manca per 5 s bloccano la ripresa e richiedono il congedo controllato con esito irrisolto. [Protocollo WebSocket](https://developers.telnyx.com/docs/inference/ai-assistants/realtime-conversations) · [Tool lato client](https://developers.telnyx.com/docs/inference/ai-assistants/client-side-tools)
+
+GPT-4.1 ha trascritto l'ingresso audio inglese senza emettere una risposta o una chiamata al tool nei 19 s di osservazione. GPT-Live 1 con la propria voce e delega Telnyx esplicita ha restituito `conversation_ended` prima dell'input nel laboratorio. Queste osservazioni non identificano la causa a monte.
+
+Per ripetere una coppia 5/25 s con il modello hosted Kimi e senza copiare alcun parametro dalla produzione, usa la chiave locale già autorizzata. Ogni esecuzione crea e rimuove il proprio profilo. La verifica usa il testo sintetico in inglese, italiano o giapponese; su macOS è disponibile anche l'ingresso audio tramite `OWNER_TOOL_INPUT=pcm`. La parola di controllo opzionale è esclusiva della sonda.
+
+```sh
+OWNER_TOOL_LANGUAGE=ja node --env-file=.dev.vars.voice scripts/probe-owner-tool-virtual.mjs --ws
+OWNER_TOOL_LANGUAGE=en OWNER_TOOL_MARKER=true node --env-file=.dev.vars.voice scripts/probe-owner-tool-virtual.mjs --ws
+```

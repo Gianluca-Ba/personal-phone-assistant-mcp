@@ -74,6 +74,22 @@ export async function syntheticOwnerCall(
     fixture,
     env,
     tool,
+    async acknowledgeToolOutput() {
+      const gate = bridge.ownerClarification;
+      if (
+        gate.question?.status === "delivering" &&
+        bridge.voice.frames.some(
+          (frame) =>
+            frame.item?.type === "function_call_output" &&
+            frame.item.call_id === gate.toolCallId,
+        )
+      )
+        await bridge.onVoice({
+          type: "response.tool_call.completed",
+          tool_call: { id: gate.toolCallId },
+          status: "success",
+        });
+    },
     url: origin + "/owner/calls/" + requestId,
     serve: (request) => worker.fetch(request, env),
   };
