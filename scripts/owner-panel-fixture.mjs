@@ -8,7 +8,9 @@ export async function syntheticOwnerCall(
   origin,
   secret,
   requestId = crypto.randomUUID(),
+  { realtime = false } = {},
 ) {
+  const started = performance.now();
   class StagingBridge extends VoiceBridge {
     constructor(storage, env, deps) {
       super(
@@ -19,7 +21,12 @@ export async function syntheticOwnerCall(
           OWNER_PANEL_ORIGIN: origin,
           OWNER_PANEL_SECRET: secret,
         },
-        deps,
+        {
+          ...deps,
+          now: realtime
+            ? () => deps.now() + Math.floor(performance.now() - started)
+            : deps.now,
+        },
       );
     }
   }
@@ -45,7 +52,7 @@ export async function syntheticOwnerCall(
   await bridge.onWebhook({
     id: crypto.randomUUID(),
     event_type: "call.answered",
-    occurred_at: new Date(fixture.now()).toISOString(),
+    occurred_at: new Date(bridge.now()).toISOString(),
     payload: {
       connection_id: env.VOICE_APP_ID,
       call_control_id: bridge.context.call_id,
@@ -71,7 +78,7 @@ export async function syntheticOwnerCall(
     });
   }
   return {
-    fixture,
+    fixture: { ...fixture, now: bridge.now },
     env,
     tool,
     async acknowledgeToolOutput() {

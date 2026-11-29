@@ -155,10 +155,17 @@ function askedForTotal(text) {
   );
 }
 function virtualBridge(ws) {
+  const epoch = Date.now(),
+    started = performance.now();
+  const now = () => epoch + Math.floor(performance.now() - started);
   return {
-    context: { answered_at: Date.now(), request_id: crypto.randomUUID() },
+    now,
+    context: {
+      answered_at: new Date(now()).toISOString(),
+      request_id: crypto.randomUUID(),
+    },
     voice: ws,
-    ownerClarification: new OwnerClarification(Date.now),
+    ownerClarification: new OwnerClarification(now),
     ended: false,
     silence: { activity() {} },
     modelMustRemainSilent: () => false,

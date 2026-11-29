@@ -23,11 +23,10 @@ export class SyntheticCall extends DurableObject {
       this.env.OWNER_PANEL_ORIGIN,
       this.env.OWNER_PANEL_SECRET,
       id,
+      { realtime: true },
     );
     const stage = await this.stage;
     const b = stage.fixture.b;
-    b.now = () => Date.now();
-    b.ownerClarification.now = b.now;
     const response = await stage.serve(request);
     if (!this.started && response.ok && request.method === "GET") {
       this.started = true;

@@ -15,9 +15,9 @@ async function demo() {
   const server = createServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const origin = "http://127.0.0.1:" + server.address().port;
-  const stage = await syntheticOwnerCall(origin, secret);
-  stage.fixture.b.ownerClarification.now = () => Date.now();
-  stage.fixture.b.now = () => Date.now();
+  const stage = await syntheticOwnerCall(origin, secret, undefined, {
+    realtime: true,
+  });
   let asked = false;
   server.on("request", async (req, res) => {
     try {
