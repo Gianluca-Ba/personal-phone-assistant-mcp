@@ -1,0 +1,80 @@
+// All provider transports and call data in this module are synthetic.
+import { createOfflineVoiceFixture } from "./offline-voice-fixture.mjs";
+import { VoiceBridge } from "../workers/voice/src/bridge.mjs";
+import worker, { VoiceSession } from "../workers/voice/src/index.mjs";
+import { clarificationTool } from "../workers/voice/src/owner-clarification.mjs";
+
+export async function syntheticOwnerCall(
+  origin,
+  secret,
+  requestId = crypto.randomUUID(),
+) {
+  class StagingBridge extends VoiceBridge {
+    constructor(storage, env, deps) {
+      super(
+        storage,
+        {
+          ...env,
+          OWNER_CLARIFICATION_MODE: "staging",
+          OWNER_PANEL_ORIGIN: origin,
+          OWNER_PANEL_SECRET: secret,
+        },
+        deps,
+      );
+    }
+  }
+  const fixture = await createOfflineVoiceFixture({
+    Bridge: StagingBridge,
+    requestId,
+    destination: "+12025550106",
+    instructions: "Ask the price of a synthetic service. Do not book.",
+  });
+  const bridge = fixture.b,
+    env = bridge.env;
+  const session = new VoiceSession({ storage: bridge.storage }, env);
+  session.bridge = bridge;
+  env.VOICE_SESSIONS = {
+    idFromName: (name) => name,
+    get: (id) => ({
+      fetch: (request) =>
+        id === requestId
+          ? session.fetch(request)
+          : new Response(null, { status: 404 }),
+    }),
+  };
+  await bridge.onWebhook({
+    id: crypto.randomUUID(),
+    event_type: "call.answered",
+    occurred_at: new Date(fixture.now()).toISOString(),
+    payload: {
+      connection_id: env.VOICE_APP_ID,
+      call_control_id: bridge.context.call_id,
+      client_state: Buffer.from(
+        JSON.stringify({ request_id: requestId, nonce: bridge.context.nonce }),
+      ).toString("base64"),
+    },
+  });
+  await fixture.recipient("もしもし、ご用件をどうぞ。");
+  function tool(
+    name = clarificationTool.client_side_tool.name,
+    args = { reason: "price_unclear" },
+    callId = crypto.randomUUID(),
+  ) {
+    return bridge.onVoice({
+      type: "conversation.item.created",
+      item: {
+        type: "function_call",
+        name,
+        arguments: JSON.stringify(args),
+        call_id: callId,
+      },
+    });
+  }
+  return {
+    fixture,
+    env,
+    tool,
+    url: origin + "/owner/calls/" + requestId,
+    serve: (request) => worker.fetch(request, env),
+  };
+}

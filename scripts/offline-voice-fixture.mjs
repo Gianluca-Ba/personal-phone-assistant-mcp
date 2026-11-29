@@ -31,6 +31,7 @@ class Socket {
 export async function createOfflineVoiceFixture({
   random = () => 100,
   Bridge = VoiceBridge,
+  requestId = crypto.randomUUID(),
   destination = "+81343453600",
   instructions = "Ask the authorized product availability question; do not invent answers.",
 } = {}) {
@@ -38,7 +39,7 @@ export async function createOfflineVoiceFixture({
   const network = [],
     jobs = [];
   const row = {
-    id: crypto.randomUUID(),
+    id: requestId,
     status: "dialing",
     callback_token: crypto.randomUUID(),
     destination_number: destination,

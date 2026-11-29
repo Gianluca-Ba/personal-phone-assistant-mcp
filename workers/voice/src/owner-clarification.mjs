@@ -68,6 +68,7 @@ export class OwnerClarification {
     if (
       this.question ||
       !args ||
+      typeof args.reason !== "string" ||
       Object.keys(args).length !== 1 ||
       !Object.hasOwn(questions, args.reason)
     )
@@ -133,7 +134,15 @@ export async function handleClarificationTool(bridge, item, args) {
       gate.toolCallId = item.call_id;
       bridge.suppressCurrentResponse("owner_clarification");
       const decision = await result;
-      if (bridge.ended || bridge.failing || decision === "ended") return true;
+      if (
+        bridge.ended ||
+        bridge.failing ||
+        decision === "ended" ||
+        bridge.context.terminal_at ||
+        bridge.context.close_dispatched ||
+        bridge.controller?.recipientTerminal
+      )
+        return true;
       if (decision === "clarify") {
         bridge.silence.activity();
         output = {

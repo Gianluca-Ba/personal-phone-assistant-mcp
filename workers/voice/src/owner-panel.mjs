@@ -21,6 +21,17 @@ function authorized(request, env) {
     return false;
   }
 }
+function callEnded(bridge) {
+  return (
+    bridge.ended ||
+    bridge.failing ||
+    bridge.voice?.readyState !== 1 ||
+    bridge.context.terminal_at ||
+    bridge.context.close_dispatched ||
+    bridge.context.failure ||
+    bridge.controller?.recipientTerminal
+  );
+}
 export async function routeOwnerPanel(request, env, session = null) {
   const url = new URL(request.url);
   const match = route.exec(url.pathname);
@@ -57,15 +68,7 @@ export async function routeOwnerPanel(request, env, session = null) {
   const gate = bridge.ownerClarification;
   if (!gate || bridge.context?.request_id !== match[1])
     return response("Chiamata non disponibile", 404);
-  if (
-    bridge.ended ||
-    bridge.failing ||
-    bridge.voice?.readyState !== 1 ||
-    bridge.context.terminal_at ||
-    bridge.context.close_dispatched ||
-    bridge.context.failure
-  )
-    return response("Chiamata terminata", 410);
+  if (callEnded(bridge)) return response("Chiamata terminata", 410);
   gate.expire();
   if (request.method === "POST") {
     const reader = request.body?.getReader();
@@ -82,14 +85,7 @@ export async function routeOwnerPanel(request, env, session = null) {
       }
       chunks.push(part.value);
     }
-    if (
-      bridge.ended ||
-      bridge.failing ||
-      bridge.context.close_dispatched ||
-      bridge.context.failure ||
-      bridge.voice?.readyState !== 1
-    )
-      return response("Chiamata terminata", 410);
+    if (callEnded(bridge)) return response("Chiamata terminata", 410);
     const data = new URLSearchParams(Buffer.concat(chunks).toString());
     const status = gate.answer(match[1], data.get("nonce"), data.get("choice"));
     if (status !== 200)

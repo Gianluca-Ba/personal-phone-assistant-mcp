@@ -171,3 +171,19 @@ it("serves the simulated call over loopback HTTP, authenticates the browser form
     proc.kill();
   }
 });
+it("rejects a pending answer as soon as the recipient closes the conversation", async () => {
+  const { stage, get, answer } = await setup();
+  const wait = stage.tool();
+  const nonce = (await (await get()).text()).match(
+    /name="nonce" value="([a-f0-9-]+)"/,
+  )![1];
+  stage.fixture.b.controller.recipientTerminal = { kind: "refused" };
+  expect((await answer(nonce)).status).toBe(410);
+  await stage.fixture.cleanup();
+  await wait;
+  expect(
+    stage.fixture.b.voice.frames.some((f: any) =>
+      f.item?.output?.includes("OWNER_REQUESTED_CLARIFICATION"),
+    ),
+  ).toBe(false);
+});
