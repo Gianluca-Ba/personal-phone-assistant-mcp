@@ -216,3 +216,60 @@ it.each([
     expect(f.frames()).toHaveLength(0);
   },
 );
+it("recognizes the separate Nova final before the politeness suffix and keeps the original deadline", async () => {
+  const f = await fixture();
+  await f.recipient("もしもし。");
+  await f.recipient("少々お待ち");
+  const deadline = f.b.controller.hold?.deadline;
+  expect(deadline).toBe(f.now() + 90000);
+  f.advance(950);
+  await f.recipient("ください。");
+  await f.b.checkDialogue();
+  expect(f.b.controller.hold?.deadline).toBe(deadline);
+  expect(classifyRecipientTurn("ください。").kind).not.toBe("hold_request");
+  expect(
+    classifyRecipientTurn("「少々お待ち」と書いてあります。").kind,
+  ).not.toBe("hold_request");
+  expect(classifyRecipientTurn("少々お待ちのようでした。").kind).not.toBe(
+    "hold_request",
+  );
+});
+
+it("discards a Nova interim without treating it as a reply, only after five seconds of verified quiet media", async () => {
+  const f = await fixture();
+  const { b } = f;
+  await f.recipient("もしもし。");
+  f.advance(800);
+  await f.generate("ask", "在庫はありますか。");
+  expect(b.marks.acknowledge(b.marks.byResponse.get("ask"))).toBe(true);
+  const prior = messages(f);
+  b.recipientAudioEpoch = 1;
+  b.activity.lastVoice = f.now();
+  b.continuousMediaSince = f.now();
+  b.turns.accept({ is_final: false, speech_final: false, transcript: "仮" });
+  expect(b.turnOpen).toBe(true);
+  f.advance(4999);
+  b.lastMediaAt = f.now();
+  await b.checkDialogue();
+  expect(b.turnOpen).toBe(true);
+  f.advance(1001);
+  await b.checkDialogue(); // no fresh carrier media
+  expect(b.turnOpen).toBe(true);
+  b.lastMediaAt = f.now();
+  b.activity.active = true;
+  await b.checkDialogue(); // acoustic speech still active
+  expect(b.turnOpen).toBe(true);
+  b.activity.active = false;
+  await b.checkDialogue();
+  expect(b.turnOpen).toBe(false);
+  expect(b.context.discarded_quiet_interims).toBe(1);
+  expect(b.context.latest_task_request.recipient_answer_at).toBeNull();
+  expect(messages(f)).toBe(prior);
+  b.turns.accept({
+    is_final: true,
+    speech_final: true,
+    transcript: "在庫はありません。",
+  });
+  expect(messages(f)).toBe(prior + 1); // a delayed real final is still delivered
+  expect(b.context.latest_task_request.recipient_answer_at).toBe(f.now());
+});

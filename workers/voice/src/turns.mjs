@@ -89,6 +89,13 @@ export class SttTurns {
       );
     return null;
   }
+  discardUnfinishedInterim() {
+    if (this.closed || this.seenFlux || !this.legacyOpen || this.pending)
+      return false;
+    this.legacyOpen = false;
+    this.onEnd({ hasTranscript: false, abandoned: true });
+    return true;
+  }
   startLegacy() {
     if (!this.legacyOpen) {
       this.legacyOpen = true;

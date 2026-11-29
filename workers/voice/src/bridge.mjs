@@ -1908,6 +1908,42 @@ export class VoiceBridge {
       }
     }
   }
+  discardQuietInterim() {
+    if (
+      !this.turnOpen ||
+      !this.recipientInterim ||
+      !this.context.dialogue_candidate_observed ||
+      !this.activity ||
+      this.activity.active ||
+      this.activity.lastVoice == null ||
+      !this.turnAudioEpoch ||
+      this.turnAudioEpoch !== this.recipientAudioEpoch ||
+      this.lastMediaAt == null ||
+      this.continuousMediaSince == null ||
+      this.now() - this.lastMediaAt >= 500 ||
+      this.modelMustRemainSilent() ||
+      this.controller.suspendedClosing?.pending
+    )
+      return;
+    // Nova can send only tentative spelling results and never endpoint them.
+    // Require five seconds of both unchanged recognition and actual quiet
+    // carrier media. An unfinished utterance supplies no words or acceptance.
+    const quietSince = Math.max(
+      this.activity.lastVoice,
+      this.recipientInterim.changedAt,
+      this.continuousMediaSince,
+    );
+    if (
+      this.now() - quietSince < 5000 ||
+      !this.turns?.discardUnfinishedInterim()
+    )
+      return;
+    if (!this.responses.get(this.controller.responseId)?.finalized)
+      this.suppressCurrentResponse("unfinished_recipient_turn");
+    this.silence.activity();
+    this.context.discarded_quiet_interims =
+      (this.context.discarded_quiet_interims ?? 0) + 1;
+  }
   async checkDialogue() {
     if (this.ended || this.failing || !this.controller || this.dialogueBusy)
       return;
@@ -1950,6 +1986,7 @@ export class VoiceBridge {
           transport_pending: this.marks.pending.size > 0,
         });
       }
+      this.discardQuietInterim();
       await this.playInitialAck();
       if (!this.context.attention && this.pickupClarificationReady())
         await this.playAttention({ pickup: true });
@@ -2496,16 +2533,16 @@ export class VoiceBridge {
           this.deliverTranscript(text);
           this.flushBufferedResponses();
         },
-        onEnd: ({ hasTranscript }) => {
+        onEnd: ({ hasTranscript, abandoned = false }) => {
           if (!hasTranscript && this.turnOpen) {
             this.recipientInterim = null;
             this.controller.routingHoldAudioOnly = false;
             this.turnOpen = false;
             this.controller.event({
               type: "recipient_turn_untranscribed",
-              interrupted: !!this.cancelledForTurn,
+              interrupted: abandoned || !!this.cancelledForTurn,
             });
-            this.observeUnrecognizedPickup();
+            if (!abandoned) this.observeUnrecognizedPickup();
           }
         },
       });
@@ -2587,7 +2624,10 @@ export class VoiceBridge {
         this.incoming.delete(this.lastChunk);
         if (!bytes.length || bytes.length > 8000)
           throw Error("Invalid media length");
-        this.lastMediaAt = this.now();
+        const mediaAt = this.now();
+        if (this.lastMediaAt == null || mediaAt - this.lastMediaAt >= 500)
+          this.continuousMediaSince = mediaAt;
+        this.lastMediaAt = mediaAt;
         if (this.env.EXTERNAL_STT === "true") {
           this.sttQueue.push(...bytes);
           if (this.sttQueue.length > 16000) throw Error("Speech input backlog");

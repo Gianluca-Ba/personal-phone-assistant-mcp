@@ -77,15 +77,24 @@ export const isHoldRequest = (text) => {
   const value = normalizeJapaneseTurn(text);
   if (/[「」『』“”"]/.test(value) || holdNegation.test(value)) return false;
   const implicit = verificationPause.test(value);
+  // Announcements often contain a courtesy followed by a renewed hold cue.
+  const lastSentence =
+    value
+      .split(/[.!?。！？]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .at(-1) ?? "";
   // Observed Nova finals can lose the last い or corrupt くださいませ.
-  // Preserve a bounded requested hold, never infer task completion from it.
+  // The recognition-only audio probe also segmented 少々お待ち | ください
+  // into separate final turns. Only the whole direct imperative is accepted;
+  // the isolated suffix ください is never a hold on its own.
   const incompleteWait =
-    /(?:お待ち|待って)くださ[。、.!！\s]*$|^(?:はい[、,\s]*)?(?:少々|少し|しばらく)[、,\s]*お待ち(?:くいませ|くだい(?:ませ)?)[。、.!！\s]*$/.test(
+    /(?:お待ち|待って)くださ[。、.!！\s]*$|^(?:はい[、,\s]*)?(?:少々|少し|しばらく)[、,\s]*お待ち(?:くいませ|くだい(?:ませ)?)?[。、.!！\s]*$/.test(
       value,
     );
   return (
     holdRequest.test(value) ||
-    spokenHold.test(value) ||
+    spokenHold.test(lastSentence) ||
     implicit ||
     incompleteWait ||
     isRoutingHold(value)
