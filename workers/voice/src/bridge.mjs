@@ -1,3 +1,10 @@
+import {
+  clarificationInstructions,
+  clarificationTool,
+  handleClarificationTool,
+  OwnerClarification,
+  ownerPanelEnabled,
+} from "./owner-clarification.mjs";
 import { dtmfTuning, progressEvidence, menuText } from "./ivr-progress.mjs";
 import { fetchSocketUpgrade } from "./upgrade.mjs";
 import {
@@ -99,6 +106,8 @@ export class VoiceBridge {
     this.webhookOperations = new Map();
     this.ended = false;
     this.silence = new SilenceWatchdog({ now });
+    if (ownerPanelEnabled(env))
+      this.ownerClarification = new OwnerClarification(now);
     this.spokenBlocks = 0;
   }
   async load() {
@@ -183,6 +192,11 @@ export class VoiceBridge {
         a.tools.some((t) => t.type !== "client_side_tool")
       )
         throw Error("Assistant configuration drift");
+      if (
+        this.ownerClarification &&
+        !a.tools.some((t) => t.client_side_tool?.name === clarificationTool.client_side_tool.name)
+      )
+        throw Error("Staging assistant missing owner clarification tool");
       try {
         this.preflightStage = "provider_connections";
         await Promise.all([
@@ -1180,6 +1194,7 @@ export class VoiceBridge {
     allowAttention = false,
   } = {}) {
     return !!(
+      this.ownerClarification?.locked ||
       (!allowTaskSpeech && this.taskSpeechPending()) ||
       (!allowDialogueGate &&
         this.context.dialogue_gate_required === true &&
@@ -1798,6 +1813,19 @@ export class VoiceBridge {
     this.dialogueBusy = true;
     try {
       const c = this.controller;
+      const ownerGate = this.ownerClarification;
+      ownerGate?.expire();
+      if (
+        ownerGate?.pending &&
+        (c.recipientTerminal || this.context.close_dispatched)
+      )
+        ownerGate.finish("ended");
+      if (ownerGate?.stopping && !this.context.controlled_close_requested)
+        this.requestControlledStop(
+          ownerGate.question.status === "expired"
+            ? "owner_decision_expired"
+            : "owner_requested_close",
+        );
       // Nova can leave the transfer announcement's turn open throughout hold
       // music. Energy alone does not make that stale announcement a new human
       // sentence. This exception is limited to an expired routing lease and a
@@ -1883,6 +1911,7 @@ export class VoiceBridge {
           !this.activity?.active &&
           this.now() >= c.acousticGuardUntil,
         held:
+          this.ownerClarification?.locked ||
           !!c.hold ||
           !!c.menu?.isIvr ||
           this.context.ivr_progress?.state === "awaiting_transition" ||
@@ -2202,7 +2231,7 @@ export class VoiceBridge {
               outbound_task: composeOutboundTask(this.context.instructions, {
                 systemInitialAck: this.env.OUTBOUND_INITIAL_ACK === "true",
                 routingPolicy: this.context.routing_policy,
-              }),
+              }) + (this.ownerClarification ? "\n" + clarificationInstructions : ""),
               outbound_request_id: this.context.request_id,
             },
           },
@@ -2695,6 +2724,11 @@ export class VoiceBridge {
       } catch {
         args = null;
       }
+      if (
+        this.ownerClarification &&
+        (await handleClarificationTool(this, frame.item, args))
+      )
+        return;
       const finishing = frame.item.name === "finish_call_after_goodbye";
       const pending =
         this.controller?.pending ?? this.controller?.suspendedClosing?.pending;
@@ -3121,6 +3155,7 @@ export class VoiceBridge {
       );
   }
   cleanup() {
+    this.ownerClarification?.finish("ended");
     clearInterval(this.timer);
     clearInterval(this.inputPump);
     clearInterval(this.sttKeepAlive);

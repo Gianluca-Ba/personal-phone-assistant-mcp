@@ -1,3 +1,4 @@
+import { routeOwnerPanel } from "./owner-panel.mjs";
 import { probePreflight } from "./preflight-probe.mjs";
 import { VoiceBridge } from "./bridge.mjs";
 import {
@@ -27,6 +28,8 @@ const uuid = /^[a-f0-9-]{36}$/;
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/owner/calls/"))
+      return (await routeOwnerPanel(request, env)) ?? reply({ error: "Not found" }, 404);
     if (request.method === "GET" && url.pathname === "/health")
       return reply({
         service: "outbound-voice-control",
@@ -198,6 +201,8 @@ export class VoiceSession {
   async fetch(request) {
     const url = new URL(request.url);
     try {
+      if (url.pathname.startsWith("/owner/calls/"))
+        return (await routeOwnerPanel(request, this.env, this)) ?? reply({ error: "Not found" }, 404);
       if (
         url.pathname === "/diagnostics/preflight" &&
         request.method === "POST" &&
