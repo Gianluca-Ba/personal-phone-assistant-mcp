@@ -11,6 +11,14 @@ const empty = (status) =>
   new Response(null, { status, headers: privateHeaders });
 const json = (value) => Response.json(value, { headers: privateHeaders });
 
+function appleDeviceKind(request) {
+  const agent = request.headers.get("User-Agent") ?? "";
+  if (/iPhone|iPod/.test(agent)) return "iphone";
+  if (agent.includes("iPad")) return "ipad";
+  if (agent.includes("Macintosh")) return "mac";
+  return null;
+}
+
 async function readSmallObject(request) {
   if (Number(request.headers.get("Content-Length")) > 4096) return null;
   const reader = request.body?.getReader();
@@ -55,10 +63,11 @@ export async function routeOwnerPush(request, env) {
     });
   if (!path.startsWith("/owner/") || path.startsWith("/owner/calls/"))
     return null;
+  const assets = { monitor: env.OWNER_STAGE_MONITOR === "enabled" };
   // The manifest, icons and service worker are static. Every owner operation,
   // the landing page and every call panel require the existing owner session.
   if (path !== "/owner/" && !path.startsWith("/owner/push/"))
-    return request.method === "GET" ? ownerPushAsset(path) : empty(405);
+    return request.method === "GET" ? ownerPushAsset(path, assets) : empty(405);
   if (!ownerAuthorized(request, env))
     return new Response("Accedi come proprietario.", {
       status: 401,
@@ -69,7 +78,7 @@ export async function routeOwnerPush(request, env) {
       },
     });
   if (path === "/owner/")
-    return request.method === "GET" ? ownerPushAsset(path) : empty(405);
+    return request.method === "GET" ? ownerPushAsset(path, assets) : empty(405);
   if (path === "/owner/push/config") {
     if (request.method !== "GET") return empty(405);
     if (!/^[A-Za-z0-9_-]{87}$/.test(env.OWNER_PUSH_VAPID_PUBLIC_KEY ?? ""))
@@ -92,11 +101,18 @@ export async function routeOwnerPush(request, env) {
   const body = await readSmallObject(request);
   if (!body) return empty(400);
   if (path === "/owner/push/demo" && env.OWNER_PUSH_DEMO === "synthetic") {
-    if (Object.keys(body).length) return empty(400);
+    const twoQuestions =
+      env.OWNER_STAGE_MONITOR === "enabled" &&
+      Object.keys(body).length === 1 &&
+      body.scenario === "follow_up";
+    if (Object.keys(body).length && !twoQuestions) return empty(400);
     const id = crypto.randomUUID();
     const call = env.VOICE_SESSIONS.get(env.VOICE_SESSIONS.idFromName(id));
     const result = await call.fetch("https://owner-push.internal/demo/" + id, {
       method: "POST",
+      ...(twoQuestions
+        ? { headers: { "X-Stage-Scenario": "two_questions" } }
+        : {}),
     });
     return result.ok ? json({ panelUrl: "/owner/calls/" + id }) : empty(503);
   }
@@ -119,9 +135,12 @@ export async function routeOwnerPush(request, env) {
       ? ["subscription/status", "POST", body]
       : ["subscription", "DELETE", body];
   } else return empty(400);
+  const headers = { "Content-Type": "application/json" };
+  const kind = method === "PUT" ? appleDeviceKind(request) : null;
+  if (kind) headers["X-Owner-Device-Kind"] = kind;
   const r = await registry.fetch("https://owner-push.internal/" + route, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(data),
   });
   if (!r.ok)

@@ -1,4 +1,5 @@
 import { ownerIcons } from "./owner-push-icons.mjs";
+import { ownerMonitorScript } from "./owner-monitor-ui.mjs";
 
 const base = "/owner/";
 const manifest = {
@@ -18,7 +19,13 @@ const manifest = {
     purpose: "any maskable",
   })),
 };
-const page = `<!doctype html>
+const menu = `<details class="panel-menu">
+<summary>Menu</summary><nav aria-label="Gestione pannello">
+<a href="/owner/dispositivi">Dispositivi collegati</a>
+<a href="/owner/password">Cambia password</a>
+</nav></details>`;
+
+const page = (monitor) => `<!doctype html>
 <html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0a5b52"><link rel="manifest" crossorigin="use-credentials" href="/owner/manifest.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/owner/icon-180.png"><link rel="icon" href="/owner/icon-192.png">
@@ -31,16 +38,21 @@ h1{font-size:clamp(2.25rem,7.6vw,3.5rem);line-height:1.06;letter-spacing:-.05em;
 section{border-block:1px solid #cfd9d3;padding:1.4rem 0;margin:1.65rem 0}.label{font-weight:700;margin-bottom:.35rem}button{width:100%;font:inherit;font-weight:700;padding:1rem;border:0;border-radius:.65rem;background:#0a5b52;color:white;min-height:48px;cursor:pointer}button:disabled{opacity:.65}
 button:focus-visible,a:focus-visible{outline:3px solid #b66423;outline-offset:3px}#demo{color:#07574e;background:transparent;border:1px solid #88a39b;margin:1rem 0;font-weight:600}[hidden]{display:none!important}
 small{display:block;font-size:.9rem;line-height:1.55;color:#465c57;margin-top:1rem}
+.panel-header{display:flex;align-items:center;justify-content:space-between;gap:.7rem}.panel-menu{position:relative}.panel-menu summary{cursor:pointer;padding:.55rem .65rem;color:#0a5b52;font-weight:700;white-space:nowrap}.panel-menu nav{position:absolute;z-index:1;right:0;min-width:max-content;background:white;border:1px solid #cfd9d3;border-radius:.55rem;padding:.4rem}.panel-menu a{display:block;color:#07574e;padding:.7rem}.panel-menu summary:focus-visible{outline:3px solid #b66423}.monitor-status{color:#465c57}
+#follow-up-demo{color:#07574e;background:transparent;border:1px solid #88a39b;font-weight:600}
 </style>
-<script src="/owner/app.js" defer></script></head><body><main>
-<div class="brand"><img src="/owner/icon-192.png" alt="">Assistente telefonico</div><h1>Avvisi delle chiamate</h1>
+<script src="/owner/app.js" defer></script>${monitor ? '<script src="/owner/monitor.js" defer></script>' : ""}</head><body><main>
+<header class="panel-header"><div class="brand"><img src="/owner/icon-192.png" alt="">Assistente telefonico</div>${monitor ? menu : ""}</header><h1>Avvisi delle chiamate</h1>
+ ${monitor ? '<p id="monitor-status" class="monitor-status" role="status">Verifica delle richieste in corso…</p>' : ""}
 <p>Ricevi un avviso su questo dispositivo quando l’assistente ha bisogno di una tua scelta durante una telefonata.</p>
 <section aria-labelledby="device"><p class="label" id="device">Questo dispositivo</p>
 <p id="state" aria-live="polite" role="status">Verifica delle notifiche in corso…</p><button type="button" id="action" hidden></button>
 <p id="install" hidden>Su iPhone o iPad con iOS 16.4 o successivo, apri Condividi, scegli «Aggiungi alla schermata Home» e avvia Assistente dalla nuova icona.</p>
 <noscript><p>Attiva JavaScript per gestire le notifiche di questo dispositivo.</p></noscript></section>
 <small id="simulation" hidden>Ambiente di prova. Gli invii sono simulati sul server. Il dispositivo può chiedere il permesso di ricevere notifiche.</small>
-<button type="button" id="demo" hidden>Prova una domanda simulata</button><p id="demo-status" role="status" hidden></p></main></body></html>`;
+<button type="button" id="demo" hidden>Prova una domanda simulata</button>
+${monitor ? '<button type="button" id="follow-up-demo" hidden>Prova due domande successive</button>' : ""}
+<p id="demo-status" role="status" hidden></p></main></body></html>`;
 
 // Served as first-party JavaScript so the authenticated page needs no inline script.
 const app = String.raw`"use strict";
@@ -49,6 +61,7 @@ const action = document.getElementById("action");
 const install = document.getElementById("install");
 let registration, subscription, serverKey, operation;
 const demo = document.getElementById("demo");
+const followUpDemo = document.getElementById("follow-up-demo");
 const demoStatus = document.getElementById("demo-status");
 const panelPath = /^\/owner\/calls\/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/;
 function display(message, label, next) {
@@ -163,10 +176,12 @@ async function init() {
   display("Verifica delle notifiche in corso…");
   install.hidden = true;
   demo.hidden = true;
+  if (followUpDemo) followUpDemo.hidden = true;
   try {
     const config = await (await api("config")).json();
     document.getElementById("simulation").hidden = config.simulated !== true;
     demo.hidden = config.demoUrl !== "/owner/push/demo";
+    if (followUpDemo) followUpDemo.hidden = demo.hidden || config.simulated !== true;
     demo.textContent =
       config.simulated === false
         ? "Prova un avviso sul mio iPhone"
@@ -249,16 +264,19 @@ action.addEventListener("click", async () => {
     failure(e);
   }
 });
-demo.addEventListener("click", async () => {
-  if (demo.disabled || demo.hidden) return;
+async function startDemo(button, payload) {
+  if (button.disabled || button.hidden) return;
   demo.disabled = true;
+  if (followUpDemo) followUpDemo.disabled = true;
   demoStatus.hidden = false;
   demoStatus.textContent = "Apertura della domanda…";
   try {
-    const data = await (await api("demo", {})).json();
+    const data = await (await api("demo", payload)).json();
     if (typeof data.panelUrl !== "string" || !panelPath.test(data.panelUrl))
       throw Error("panel");
-    location.assign(data.panelUrl);
+    if (typeof window.ownerMonitorOpen === "function")
+      window.ownerMonitorOpen(data.panelUrl);
+    else location.assign(data.panelUrl);
   } catch (error) {
     demoStatus.textContent =
       error?.status === 401
@@ -268,8 +286,13 @@ demo.addEventListener("click", async () => {
           : "Impossibile aprire la prova. Puoi riprovare.";
   } finally {
     demo.disabled = false;
+    if (followUpDemo) followUpDemo.disabled = false;
   }
-});
+}
+demo.addEventListener("click", () => startDemo(demo, {}));
+followUpDemo?.addEventListener("click", () =>
+  startDemo(followUpDemo, { scenario: "follow_up" }),
+);
 void init();`;
 
 const serviceWorker = String.raw`"use strict";
@@ -311,7 +334,7 @@ self.addEventListener("notificationclick", (event) => {
   event.waitUntil(self.clients.openWindow(new URL(path, self.location.origin).href));
 });`;
 
-export function ownerPushAsset(pathname) {
+export function ownerPushAsset(pathname, { monitor = false } = {}) {
   const privacy = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -324,7 +347,10 @@ export function ownerPushAsset(pathname) {
       headers: { ...privacy, "Content-Type": type, ...extra },
     });
   }
-  if (pathname === "/owner/") return respond(page, "text/html; charset=utf-8");
+  if (pathname === "/owner/")
+    return respond(page(monitor), "text/html; charset=utf-8");
+  if (pathname === "/owner/monitor.js" && monitor)
+    return respond(ownerMonitorScript, "text/javascript; charset=utf-8");
   if (pathname === "/owner/manifest.webmanifest")
     return respond(
       JSON.stringify(manifest),

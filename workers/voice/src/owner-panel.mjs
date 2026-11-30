@@ -38,6 +38,7 @@ function callEnded(bridge) {
   );
 }
 const stateHeader = "X-Owner-Panel-State";
+const RETURN_HOME_MS = 30000;
 const tokyoTime = new Intl.DateTimeFormat("it-IT", {
   timeZone: "Asia/Tokyo",
   dateStyle: "short",
@@ -59,7 +60,7 @@ function scheduleExpiry(requestStart) {
   }, Math.max(0, remaining));
 }
 async function poll() {
-  if (busy || finished) return;
+  if (busy || finished || panel.dataset.state === "recorded") return;
   clearTimeout(pollTimer);
   busy = true;
   const start = performance.now();
@@ -85,6 +86,7 @@ async function poll() {
       panel.replaceChildren(template.content);
       panel.dataset.state = state;
       scheduleExpiry(start);
+      window.dispatchEvent(new Event("owner-panel-change"));
     }
   } catch {} finally {
     busy = false;
@@ -132,7 +134,13 @@ export async function routeOwnerPanel(request, env, session = null) {
   const gate = bridge.ownerClarification;
   if (!gate || bridge.context?.request_id !== match[1])
     return response("Chiamata non disponibile", 404);
-  if (callEnded(bridge)) return response("Chiamata terminata", 410);
+  const monitor = env.OWNER_STAGE_MONITOR === "enabled";
+  const receiptAt = monitor ? gate.question?.ownerAnswerAt : undefined;
+  if (
+    callEnded(bridge) &&
+    (request.method === "POST" || receiptAt === undefined)
+  )
+    return response("Chiamata terminata", 410);
   if (gate.insufficientTime)
     return response(
       "Il tempo rimasto è insufficiente. L’assistente concluderà la chiamata lasciando aperta la questione.",
@@ -179,14 +187,24 @@ export async function routeOwnerPanel(request, env, session = null) {
       );
     if (status !== 200)
       return response("Questa scelta non è più disponibile.", status);
+    if (monitor) gate.question.ownerAnswerAt = bridge.now();
     return response(null, 303, { Location: url.pathname });
   }
   const q = gate.question;
-  const state = q?.status ?? "idle";
+  const state = receiptAt === undefined ? (q?.status ?? "idle") : "recorded";
   const previous = request.headers.get(stateHeader);
   if (previous === state) return response(null, 204);
-  const content = gate.pending
-    ? `<p>${q.title}</p><p>Rispondi entro <time datetime="${new Date(q.deadline).toISOString()}">${tokyoTime.format(q.deadline)} JST</time> (ora di Tokyo).</p>
+  const returnDelay =
+    receiptAt === undefined
+      ? 0
+      : Math.max(0, RETURN_HOME_MS - (bridge.now() - receiptAt));
+  const content =
+    state === "recorded"
+      ? `<p class="receipt">Richiesta registrata</p>
+    <a class="home-link" href="/owner/">Torna alla home</a>
+    <p>Ritorno alla home tra <span data-return-home-ms="${returnDelay}" aria-live="off">${Math.ceil(returnDelay / 1000)}</span> s.</p>`
+      : gate.pending
+        ? `<p>${q.title}</p><p>Rispondi entro <time datetime="${new Date(q.deadline).toISOString()}">${tokyoTime.format(q.deadline)} JST</time> (ora di Tokyo).</p>
     <form method="post" data-remaining-ms="${Math.max(0, q.deadline - bridge.now())}"><input type="hidden" name="nonce" value="${q.nonce}"><button name="choice" value="clarify">${q.clarifyLabel}</button>
     <button name="choice" value="close">Concludi e lascia la questione aperta</button></form>
     <form method="post" class="custom">
@@ -196,7 +214,7 @@ export async function routeOwnerPanel(request, env, session = null) {
       <textarea id="custom-answer" name="customText" rows="3" maxlength="${OWNER_CUSTOM_MAX_LENGTH}" required autocomplete="off" aria-describedby="custom-help"></textarea>
       <button type="submit">Invia la tua domanda</button>
     </form>`
-    : `<p>${!q ? "In ascolto di una domanda…" : state === "delivering" ? "Scelta inviata. In attesa della conferma del servizio vocale." : state === "expired" ? "Tempo scaduto. L’assistente concluderà la chiamata." : state === "provider_closed" ? "Il canale vocale ha chiuso la domanda. L’assistente concluderà la chiamata." : "Scelta registrata."}</p>`;
+        : `<p>${!q ? "In ascolto di una domanda…" : state === "delivering" ? "Scelta inviata. In attesa della conferma del servizio vocale." : state === "expired" ? "Tempo scaduto. L’assistente concluderà la chiamata." : state === "provider_closed" ? "Il canale vocale ha chiuso la domanda. L’assistente concluderà la chiamata." : "Scelta registrata."}</p>`;
   const htmlHeaders = {
     "Content-Type": "text/html; charset=utf-8",
     [stateHeader]: state,
@@ -205,9 +223,10 @@ export async function routeOwnerPanel(request, env, session = null) {
   const nonce = crypto.randomUUID();
   return response(
     `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Decisione sulla chiamata</title>
-    <style>body{font:1rem/1.5 system-ui;margin:3rem auto;max-width:32rem;padding:0 1rem;color:#142936;background:#f8faf9}button{display:block;margin:1rem 0;padding:.7rem 1rem;font:inherit;cursor:pointer}code{overflow-wrap:anywhere}.custom{border-top:1px solid #acbabd;padding-top:1rem}.custom label{font-weight:600}.custom p{margin:.35rem 0 .6rem}.custom textarea{box-sizing:border-box;width:100%;padding:.6rem;font:inherit;resize:vertical}button:focus-visible,textarea:focus-visible{outline:2px solid #0a5b52;outline-offset:2px}</style></head>
-    <body><main><h1>Decisione sulla chiamata</h1><p>Richiesta <code>${match[1]}</code></p>
-    <section id="decision" data-state="${state}" aria-live="polite">${content}</section>
+    <style>body{font:1rem/1.5 system-ui;margin:3rem auto;max-width:32rem;padding:0 1rem;color:#142936;background:#f8faf9}button{display:block;margin:1rem 0;padding:.7rem 1rem;font:inherit;cursor:pointer}code{overflow-wrap:anywhere}.custom{border-top:1px solid #acbabd;padding-top:1rem}.custom label{font-weight:600}.custom p{margin:.35rem 0 .6rem}.custom textarea{box-sizing:border-box;width:100%;padding:.6rem;font:inherit;resize:vertical}button:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid #0a5b52;outline-offset:2px}.receipt{color:#0a5b52;font-size:1.25rem;font-weight:700}.home-link{display:inline-block;background:#0a5b52;color:white;padding:.7rem 1rem;border-radius:.5rem;margin-bottom:.35rem}</style>
+    ${monitor ? '<script src="/owner/monitor.js" defer></script>' : ""}</head>
+    <body><main><h1>Decisione sulla chiamata</h1>${env.OWNER_STAGE_FOLLOW_UP === "enabled" ? "<p>Domanda di follow-up</p>" : ""}<p>Richiesta <code>${match[1]}</code></p>
+    <section id="decision" data-state="${state}"${monitor && q ? ' data-monitor-deadline="' + q.deadline + '"' : ""} aria-live="polite">${content}</section>
     <noscript><p><a href="${url.pathname}">Aggiorna lo stato della chiamata</a></p></noscript>
     </main><script nonce="${nonce}">${panelScript}</script></body></html>`,
     200,
@@ -219,7 +238,8 @@ export async function routeOwnerPanel(request, env, session = null) {
         headers["Content-Security-Policy"] +
         "; connect-src 'self'; script-src 'nonce-" +
         nonce +
-        "'",
+        "'" +
+        (monitor ? " 'self'" : ""),
     },
   );
 }

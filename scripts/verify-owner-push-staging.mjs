@@ -103,8 +103,8 @@ const diag = async () => {
   assert.equal(r.status, 200, "Owner diagnostics");
   return r.json();
 };
-async function question() {
-  const r = await post("/owner/push/demo", {});
+async function question(body = {}) {
+  const r = await post("/owner/push/demo", body);
   assert.equal(r.status, 200, "Begin synthetic call");
   const { panelUrl } = await r.json();
   assert.match(panelUrl, /^\/owner\/calls\/[0-9a-f-]{36}$/);
@@ -116,6 +116,85 @@ async function question() {
     await delay(180);
   }
   throw Error("No active synthetic decision appeared");
+}
+async function checkMonitor() {
+  const path = "/owner/monitor/";
+  assert.equal((await get(path + "state", {})).status, 401);
+  assert.equal((await get(path + "events", {})).status, 401);
+  const subscription = await get(path + "events");
+  assert.equal(subscription.status, 200);
+  assert.match(subscription.headers.get("Content-Type"), /^text\/event-stream/);
+  const stream = subscription.body
+    .pipeThrough(new TextDecoderStream())
+    .getReader();
+  let buffer = "";
+  async function event(test) {
+    const timer = setTimeout(() => {
+      void stream.cancel();
+    }, 10000);
+    try {
+      for (;;) {
+        const boundary = buffer.indexOf("\n\n");
+        if (boundary < 0) {
+          const { done, value } = await stream.read();
+          if (done) throw Error("Expected a live monitor event");
+          buffer += value;
+          continue;
+        }
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const line = frame
+          .split("\n")
+          .find((line) => line.startsWith("data: "));
+        if (line) {
+          const state = JSON.parse(line.slice(6));
+          if (test(state)) return state;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  try {
+    await event((state) => state.panelUrl === null);
+    const initial = await question({ scenario: "follow_up" });
+    const first = await event((state) => state.kind === "question");
+    assert.equal(first.panelUrl, initial.panelUrl);
+    assert.equal((await answer(initial, "clarify")).status, 303);
+    assert.equal((await answer(initial, "clarify")).status, 409);
+    const blank = await event((state) => state.panelUrl === null);
+    assert.ok(blank.revision > first.revision);
+    const followUp = await event((state) => state.kind === "follow_up");
+    assert.ok(followUp.revision > blank.revision);
+    assert.notEqual(followUp.panelUrl, initial.panelUrl);
+    const next = await get(followUp.panelUrl);
+    assert.equal(next.status, 200);
+    const nonce = (await next.text()).match(
+      /name="nonce" value="([a-f0-9-]{36})"/,
+    )?.[1];
+    assert.ok(nonce);
+    assert.notEqual(nonce, initial.nonce);
+    assert.equal(
+      (
+        await answer(
+          { panelUrl: followUp.panelUrl, nonce: initial.nonce },
+          "close",
+        )
+      ).status,
+      400,
+    );
+    assert.equal(
+      (await answer({ panelUrl: followUp.panelUrl, nonce }, "close")).status,
+      303,
+    );
+    await event((state) => state.panelUrl === null);
+    assert.equal((await (await get(path + "state")).json()).panelUrl, null);
+  } finally {
+    await stream.cancel();
+  }
+  console.log(
+    "Verified live monitor updates for a synthetic question, its follow-up and completion.",
+  );
 }
 function answer(q, choice, from = origin, customText = "") {
   return send(origin + q.panelUrl, {
@@ -224,6 +303,8 @@ async function test() {
     false,
     "Stage already has a device; preserve it",
   );
+  if (mode === "--local") await checkMonitor();
+  const baseline = await diag();
   const devices = Array.from({ length: 2 }, () => {
     const recipient = createECDH("prime256v1");
     recipient.generateKeys();
@@ -260,7 +341,7 @@ async function test() {
         true,
       );
     const first = await question();
-    await waitForCount(before.count + 2);
+    await waitForCount(baseline.count + 2);
     assert.equal(
       (await answer(first, "clarify", "https://other.example.test")).status,
       403,
@@ -300,7 +381,7 @@ async function test() {
       true,
     );
     const late = await question();
-    await waitForCount(before.count + 3);
+    await waitForCount(baseline.count + 3);
     console.log(
       "Verified two enrollments, isolated unsubscribe, encrypted delivery, custom decision and replay protection. Checking expiry.",
     );
@@ -318,7 +399,7 @@ async function test() {
       204,
     );
     const final = await diag();
-    assert.equal(final.count, before.count + 3);
+    assert.equal(final.count, baseline.count + 3);
     assert.equal(final.subscribed, false);
     console.log(
       JSON.stringify({

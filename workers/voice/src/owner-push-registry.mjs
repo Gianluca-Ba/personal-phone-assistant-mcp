@@ -13,6 +13,8 @@ const deviceLimit = 5;
 const attemptsKey = "recent-attempts";
 const pilotKey = "apple-pilot-consumed";
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+const knownKinds = Object.freeze(["iphone", "ipad", "mac"]);
+const deviceId = (row) => row.id ?? row.revision;
 const reply = (status) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 const state = (subscribed) =>
@@ -105,16 +107,16 @@ export class OwnerPushRegistry {
       ),
     };
   }
-  async removeRevision(revision) {
+  async removeMatchingDevice(matches) {
     await this.storage.transaction(async (tx) => {
       const rows = await this.deviceRows(tx);
-      const kept = rows.filter((row) => row.revision !== revision);
+      const kept = rows.filter((row) => !matches(row));
       if (kept.length === rows.length) return;
       if (kept.length) await tx.put(deviceKey, kept);
       else await tx.delete(deviceKey);
     });
   }
-  async enroll(device) {
+  async enroll(device, kind) {
     const sealed = await this.seal(device);
     // Decrypt outside the storage transaction. Check its exact snapshot before
     // writing so concurrent enrollment and revocation preserve the other rows.
@@ -124,16 +126,24 @@ export class OwnerPushRegistry {
         (item) => item.device.endpoint === device.endpoint,
       );
       const old = active[index]?.device;
+      const previous = active[index]?.row;
       if (
         old?.keys.auth === device.keys.auth &&
         old.keys.p256dh === device.keys.p256dh &&
-        old.expirationTime === device.expirationTime
+        old.expirationTime === device.expirationTime &&
+        (!kind || previous.kind)
       )
         return reply(204);
       if (!old && active.length >= deviceLimit) return reply(409);
       const next = active.map(({ row }) => row);
-      if (index >= 0) next[index] = sealed;
-      else next.push(sealed);
+      const enrollment = {
+        ...sealed,
+        id: previous ? deviceId(previous) : sealed.revision,
+        enrolledAt: previous ? (previous.enrolledAt ?? null) : this.now(),
+        kind: previous?.kind ?? kind,
+      };
+      if (index >= 0) next[index] = enrollment;
+      else next.push(enrollment);
       const enrolled = await this.storage.transaction(async (tx) => {
         const current = await this.deviceRows(tx);
         if (
@@ -159,6 +169,7 @@ export class OwnerPushRegistry {
     )
       return reply(404);
     const path = u.pathname;
+    if (path === "/subscription/devices") return this.manageDevices(request);
     if (!["/subscription", "/subscription/status", "/notify"].includes(path))
       return reply(404);
     if (
@@ -184,7 +195,11 @@ export class OwnerPushRegistry {
         } catch {
           return reply(400);
         }
-        return await this.enroll(device);
+        const deviceKind = request.headers.get("X-Owner-Device-Kind");
+        return await this.enroll(
+          device,
+          knownKinds.includes(deviceKind) ? deviceKind : null,
+        );
       }
       const endpoint =
         request.method === "GET" ? null : applePushEndpoint(input?.endpoint);
@@ -195,10 +210,52 @@ export class OwnerPushRegistry {
           ? active[0]
           : active.find(({ device }) => device.endpoint === endpoint);
       if (request.method === "DELETE") {
-        if (saved) await this.removeRevision(saved.row.revision);
+        if (saved)
+          await this.removeMatchingDevice(
+            (row) => row.revision === saved.row.revision,
+          );
         return reply(204);
       }
       return state(!!saved);
+    } catch {
+      return reply(503);
+    }
+  }
+  async manageDevices(request) {
+    if (!["GET", "DELETE"].includes(request.method)) return reply(405);
+    try {
+      if (request.method === "GET") {
+        const { active } = await this.devices();
+        return Response.json(
+          {
+            devices: active.map(({ row }) => ({
+              id: deviceId(row),
+              kind: knownKinds.includes(row.kind) ? row.kind : null,
+              enrolledAt: row.enrolledAt ?? null,
+            })),
+            limit: deviceLimit,
+          },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      let input;
+      try {
+        input = await parseSmallJson(request);
+      } catch {
+        return reply(400);
+      }
+      if (
+        !input ||
+        Object.keys(input).length !== 1 ||
+        typeof input.deviceId !== "string" ||
+        !uuid.test(input.deviceId)
+      )
+        return reply(400);
+      // The management ID survives a browser refreshing this subscription.
+      await this.removeMatchingDevice(
+        (row) => deviceId(row) === input.deviceId,
+      );
+      return reply(204);
     } catch {
       return reply(503);
     }
@@ -329,7 +386,9 @@ export class OwnerPushRegistry {
         ),
       });
       if (result.status === 404 || result.status === 410)
-        await this.removeRevision(saved.row.revision);
+        await this.removeMatchingDevice(
+          (row) => row.revision === saved.row.revision,
+        );
       await result.body?.cancel();
       return result.status === 201 ? 202 : 503;
     } finally {

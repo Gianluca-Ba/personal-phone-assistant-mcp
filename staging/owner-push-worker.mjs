@@ -9,6 +9,13 @@ import { routeOwnerPush } from "../workers/voice/src/owner-push.mjs";
 import { ownerPushPending } from "../workers/voice/src/owner-push-dispatch.mjs";
 import { OwnerPushRegistry } from "../workers/voice/src/owner-push-registry.mjs";
 import { stageMissingPage, stageOwnerAccess } from "./owner-push-access.mjs";
+import {
+  routeStageMonitor,
+  StageMonitor,
+  updateStageMonitor,
+} from "./owner-push-monitor.mjs";
+import { routeStageDevices } from "./owner-push-devices.mjs";
+import { routeStagePasswordInternal } from "./owner-push-password.mjs";
 
 const internal = "https://owner-push.internal";
 const receipt = "/simulated-receipt";
@@ -44,6 +51,7 @@ export default {
     const url = new URL(request.url);
     if (!stageMode(env) || url.origin !== env.OWNER_PANEL_ORIGIN)
       return response(404);
+    env = { ...env, OWNER_STAGE_MONITOR: "enabled" };
     const access = await stageOwnerAccess(request, url, env);
     if (access instanceof Response) return access;
     request = access;
@@ -56,6 +64,8 @@ export default {
         .fetch(internal + receipt);
     }
     return (
+      (await routeStageDevices(request, env)) ??
+      (await routeStageMonitor(request, env)) ??
       (await routeOwnerPush(request, env)) ??
       (await routeOwnerPanel(request, env)) ??
       stageMissingPage()
@@ -97,8 +107,19 @@ export class SimulatedPushRegistry extends OwnerPushRegistry {
         },
       },
     });
+    this.monitor = new StageMonitor(ctx.storage);
   }
   async fetch(request) {
+    if (stageMode(this.env)) {
+      const password = await routeStagePasswordInternal(
+        request,
+        this.storage,
+        this.env,
+      );
+      if (password) return password;
+      const event = await this.monitor.handle(request);
+      if (event) return event;
+    }
     if (request.url === internal + receipt && request.method === "GET") {
       const device = await super.fetch(new Request(internal + "/subscription"));
       if (!device.ok) return response(503);
@@ -133,6 +154,12 @@ export class SyntheticPushCall extends DurableObject {
       if (!this.ctx.id.equals(this.env.VOICE_SESSIONS.idFromName(id)))
         return response(404);
       if (operation === "demo" && request.method === "POST") {
+        const scenario = request.headers.get("X-Stage-Scenario");
+        if (
+          scenario !== null &&
+          !["two_questions", "follow_up"].includes(scenario)
+        )
+          return response(400);
         // The tombstone survives hibernation. No read or repeated POST may open
         // a second question for a synthetic call that has already existed.
         const created = await this.ctx.storage.transaction(async (tx) => {
@@ -151,9 +178,30 @@ export class SyntheticPushCall extends DurableObject {
         Object.assign(stage.fixture.b.env, {
           OWNER_PUSH_MODE: "staging",
           OWNER_PUSH_REGISTRY: this.env.OWNER_PUSH_REGISTRY,
+          OWNER_STAGE_MONITOR: "enabled",
+          OWNER_STAGE_FOLLOW_UP:
+            scenario === "follow_up" ? "enabled" : undefined,
         });
-        const work = stage.tool().then(() => stage.acknowledgeToolOutput());
-        this.ctx.waitUntil(work);
+        this.scenario = scenario;
+        this.work = stage
+          .tool(undefined, {
+            reason:
+              scenario === "follow_up" ? "answer_unclear" : "price_unclear",
+          })
+          .then(() => stage.acknowledgeToolOutput());
+        const question = stage.fixture.b.ownerClarification.question;
+        this.publication = question
+          ? updateStageMonitor(this.env, "publish", {
+              id,
+              expiresAt: question.deadline,
+              kind: scenario === "follow_up" ? "follow_up" : "question",
+            }).catch(() => {})
+          : Promise.resolve();
+        this.ctx.waitUntil(
+          Promise.allSettled([this.work, this.publication]).then(() =>
+            this.finishMonitor(id),
+          ),
+        );
         return response(204);
       }
       if (operation === "pending" && request.method === "GET") {
@@ -180,6 +228,32 @@ export class SyntheticPushCall extends DurableObject {
             headers: { "Cache-Control": "no-store" },
           })
         : stageMissingPage(410);
-    return this.stage.serve(request);
+    const result = await this.stage.serve(request);
+    if (request.method === "POST" && result.status === 303) {
+      await this.finishMonitor(panel[1]);
+      if (this.scenario === "two_questions") {
+        this.ctx.waitUntil(
+          this.work.then(() => this.openFollowUp()).catch(() => {}),
+        );
+      }
+    }
+    return result;
+  }
+
+  async finishMonitor(id) {
+    await this.publication;
+    await updateStageMonitor(this.env, "finish", { id }).catch(() => {});
+  }
+
+  async openFollowUp() {
+    if (this.stage.fixture.b.ownerClarification.question?.status !== "clarify")
+      return;
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    const id = crypto.randomUUID();
+    const calls = this.env.VOICE_SESSIONS;
+    await calls.get(calls.idFromName(id)).fetch(internal + "/demo/" + id, {
+      method: "POST",
+      headers: { "X-Stage-Scenario": "follow_up" },
+    });
   }
 }

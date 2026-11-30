@@ -8,8 +8,13 @@ Il prototipo HTTPS è disponibile nel [pannello di staging](https://ppa-owner-pu
 
 1. Aprire in Safari su iPhone con iOS 16.4 o successivo il pannello di staging. Se compare il modulo **Accedi al pannello**, inserire la password dedicata fornita localmente. Il proprietario è già selezionato. Il login di produzione e le credenziali Apple sono separati da questo accesso.
 2. Dal menu Condividi scegliere **Aggiungi alla schermata Home**. Aprire la nuova icona. Il manifest usa `display: standalone`, un identificativo stabile e icone locali. L’app continua a funzionare come pannello anche senza il permesso notifiche.
-3. Toccare **Attiva su questo dispositivo** e consentire l’operazione nella finestra di iOS. Ripetere l’operazione sugli altri dispositivi, fino a un massimo di cinque. **Disattiva su questo dispositivo** rimuove soltanto l’iscrizione del dispositivo in uso. Ogni avviso può aprire la stessa domanda. Il pannello accetta una sola risposta, anche in caso di invii contemporanei.
-4. Nello staging pubblicato, **Prova una domanda simulata** avvia soltanto un esempio sintetico tramite POST autenticato. Il trasporto registrato sul Worker simula la consegna e impedisce ogni contatto con APNs. Una lettura della pagina o il tocco di un vecchio avviso non crea mai una domanda.
+3. Toccare **Attiva su questo dispositivo** e consentire l’operazione nella finestra di iOS. Ripetere l’operazione sugli altri dispositivi, fino a un massimo di cinque. Da **Menu → Dispositivi collegati** è possibile rimuovere anche un dispositivo a cui non si ha più accesso. La revoca riguarda gli avvisi del dispositivo selezionato. Il pannello accetta una sola risposta, anche in caso di invii contemporanei.
+4. **Prova una domanda simulata** avvia un esempio sintetico. **Prova due domande successive** presenta anche una domanda di follow-up circa cinque secondi dopo che il primo chiarimento è stato registrato. La home e la pagina della richiesta seguono i nuovi arrivi in tempo reale mentre restano aperte. Se la connessione agli aggiornamenti cade, il browser controlla lo stato periodicamente.
+5. Dopo l’invio, **Richiesta registrata** conferma che il pannello ha accettato la scelta. **Torna alla home** è disponibile subito e il conto alla rovescia riporta automaticamente alla home dopo 30 secondi. Una nuova domanda più recente ha la precedenza sul conto alla rovescia. Il trasporto del Worker continua a simulare gli invii verso i dispositivi.
+
+### Password di staging
+
+Da **Menu → Cambia password** inserire la password attuale e due volte quella nuova. La nuova password vale per il pannello di staging. La sessione da cui è stato effettuato il cambio viene rinnovata e le sessioni precedenti devono accedere di nuovo. Dopo una modifica effettuata nel pannello, la copia iniziale sul Mac non rappresenta più la password corrente. Conservare la nuova password nel proprio gestore.
 
 ## Scadenza e schermata di blocco
 

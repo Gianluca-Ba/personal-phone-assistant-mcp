@@ -8,6 +8,7 @@ import { createServer } from "node:https";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { createTestHarness } from "wrangler";
 
 const { devices, webkit } = createRequire(import.meta.url)(
@@ -17,6 +18,7 @@ const mode = process.argv[2] || "--local";
 assert.ok(["--local", "--https"].includes(mode));
 
 let origin, password, harness, browser, proxy, certDir;
+let verification = "accesso";
 
 async function useLocalStage() {
   const workerOrigin = "https://ppa-iphone-login.example.test";
@@ -123,6 +125,16 @@ async function useLocalStage() {
           },
         );
         res.writeHead(response.status, Object.fromEntries(response.headers));
+        if (
+          response.headers.get("Content-Type")?.startsWith("text/event-stream")
+        ) {
+          res.flushHeaders();
+          const body = Readable.fromWeb(response.body);
+          res.on("close", () => body.destroy());
+          body.on("error", () => res.end());
+          body.pipe(res);
+          return;
+        }
         res.end(Buffer.from(await response.arrayBuffer()));
       } catch {
         res.writeHead(500).end("Errore nella prova locale.");
@@ -233,7 +245,22 @@ try {
     fetch("/owner/push/config").then((response) => response.json()),
   );
   assert.equal(config.simulated, true);
+  verification = "menu";
+  await page.getByText("Menu", { exact: true }).click();
+  assert.equal(
+    await page
+      .getByRole("link", { name: "Dispositivi collegati" })
+      .getAttribute("href"),
+    "/owner/dispositivi",
+  );
+  assert.equal(
+    await page
+      .getByRole("link", { name: "Cambia password" })
+      .getAttribute("href"),
+    "/owner/password",
+  );
 
+  verification = "prima domanda";
   await Promise.all([
     page.waitForURL(/\/owner\/calls\/[a-f0-9-]{36}$/),
     page.getByRole("button", { name: "Prova una domanda simulata" }).click(),
@@ -255,15 +282,61 @@ try {
     deepLink.getByRole("button", { name: "Invia la tua domanda" }).click(),
   ]);
   assert.equal(accepted.status(), 303);
-  await deepLink.getByText("Scelta registrata.").waitFor();
+  const receipt = "Richiesta registrata";
+  const goHome = "Torna alla home";
+  await deepLink.getByText(receipt, { exact: true }).waitFor();
+  const countdown = Number(
+    await deepLink.locator("[data-return-home-ms]").textContent(),
+  );
+  assert.ok(countdown > 0 && countdown <= 30);
+  verification = "ritorno manuale";
+  await deepLink.getByRole("link", { name: goHome }).click();
+  await deepLink.waitForURL(origin + "/owner/");
+  verification = "ritorno automatico";
+  await page.getByText(receipt, { exact: true }).waitFor();
+  await page.waitForURL(origin + "/owner/", { timeout: 33000 });
+
+  // A second authenticated tab follows the incoming request without clicking.
+  verification = "arrivo della nuova domanda";
+  const observer = await context.newPage();
+  await observer.goto(origin + "/owner/");
+  await observer
+    .getByText("In attesa di richieste.", { exact: true })
+    .waitFor();
+  await observer.route("**/owner/monitor/state", (route) => route.abort());
+  await deepLink
+    .getByRole("button", { name: "Prova due domande successive" })
+    .click();
+  await deepLink.waitForURL(/\/owner\/calls\/[a-f0-9-]{36}$/);
+  const firstOfTwo = deepLink.url();
+  await observer.waitForURL(firstOfTwo);
+  verification = "follow-up";
+  await deepLink
+    .getByRole("button", { name: "Chiedi il totale senza accettare il prezzo" })
+    .click();
+  await deepLink.getByText(receipt, { exact: true }).waitFor();
+  await observer
+    .getByText("Domanda di follow-up", { exact: true })
+    .waitFor({ timeout: 9000 });
+  await deepLink
+    .getByText("Domanda di follow-up", { exact: true })
+    .waitFor({ timeout: 9000 });
+  assert.notEqual(observer.url(), firstOfTwo);
+  assert.equal(observer.url(), deepLink.url());
+  await deepLink
+    .getByRole("button", { name: "Concludi e lascia la questione aperta" })
+    .click();
+  await deepLink.getByText(receipt, { exact: true }).waitFor();
+  await deepLink.getByRole("link", { name: goHome }).click();
+  await deepLink.waitForURL(origin + "/owner/");
   console.log(
-    `WebKit iPhone 13 ${mode}: visible login, invalid retry, secure session across reload, and custom decision after deep-link sign-in verified.`,
+    `WebKit iPhone 13 ${mode}: login, secure session, menu, custom decision, 30s home return and two-tab monitor updates including follow-up verified.`,
   );
 } catch (error) {
   const sanitized = password
     ? String(error.message).split(password).join("[redacted]")
     : String(error.message);
-  console.error(sanitized);
+  console.error(`Errore durante ${verification}: ${sanitized}`);
   process.exitCode = 1;
 } finally {
   await browser?.close();

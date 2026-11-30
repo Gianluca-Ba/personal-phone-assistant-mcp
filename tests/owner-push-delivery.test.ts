@@ -10,6 +10,9 @@ import {
 const { OwnerPushRegistry } = await import(
   new URL("../workers/voice/src/owner-push-registry.mjs", import.meta.url).href
 );
+const { routeStageDevices } = await import(
+  new URL("../staging/owner-push-devices.mjs", import.meta.url).href
+);
 
 class Memory {
   entries = new Map<string, any>();
@@ -90,11 +93,16 @@ function harness() {
     return r;
   };
   let registry = instance();
-  function api(path: string, method: string, input?: any) {
+  function api(
+    path: string,
+    method: string,
+    input?: any,
+    headers?: Record<string, string>,
+  ) {
     return registry.fetch(
       new Request("https://owner-push.internal" + path, {
         method,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
         ...(input == null ? {} : { body: JSON.stringify(input) }),
       }),
     );
@@ -116,6 +124,7 @@ function harness() {
     check,
     signer,
     event,
+    fetch: (request: Request) => registry.fetch(request),
     now: () => seconds,
     advance: (n: number) => {
       seconds += n;
@@ -362,6 +371,123 @@ it("preserves a legacy sealed row when enrolling a new device and encrypts one p
   h.restart();
   expect((await h.api("/notify", "POST", ev)).status).toBe(204);
   expect(h.sent).toHaveLength(2);
+});
+
+it("lists legacy and labelled devices without exposing provider data, and removes only the selected device", async () => {
+  const h = harness(),
+    first = makeDevice(),
+    renewed = makeDevice(),
+    second = makeDevice(),
+    path = "/subscription/devices";
+  await h.api("/subscription", "PUT", first.subscription);
+  const [stored] = await h.store.get("device");
+  const { revision, iv, ciphertext } = stored;
+  await h.store.put("device", { revision, iv, ciphertext });
+  h.restart();
+  await h.api("/subscription", "PUT", second.subscription, {
+    "X-Owner-Device-Kind": "iphone",
+  });
+  const listed = await h.api(path, "GET");
+  const content = await listed.text();
+  const { devices, limit } = JSON.parse(content);
+  expect(limit).toBe(5);
+  expect(devices).toEqual([
+    { id: revision, kind: null, enrolledAt: null },
+    { id: expect.any(String), kind: "iphone", enrolledAt: h.now() },
+  ]);
+  for (const device of [first, second]) {
+    expect(content).not.toContain(device.subscription.endpoint);
+    expect(content).not.toContain(device.subscription.keys.auth);
+    expect(content).not.toContain(device.subscription.keys.p256dh);
+  }
+  expect(
+    (await h.api(path, "DELETE", { endpoint: first.subscription.endpoint }))
+      .status,
+  ).toBe(400);
+  renewed.subscription.endpoint = first.subscription.endpoint;
+  await h.api("/subscription", "PUT", renewed.subscription);
+  expect((await h.api(path, "DELETE", { deviceId: revision })).status).toBe(
+    204,
+  );
+  expect((await h.api(path, "DELETE", { deviceId: revision })).status).toBe(
+    204,
+  );
+  expect((await (await h.api(path, "GET")).json()).devices).toEqual([
+    devices[1],
+  ]);
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(202);
+  expect(h.sent).toHaveLength(1);
+  expect((await readPush(h.sent[0], second)).type).toBe("owner-clarification");
+});
+
+it("requires an authenticated same-origin management form and preserves other enrolments", async () => {
+  const h = harness(),
+    first = makeDevice(),
+    second = makeDevice();
+  await h.api("/subscription", "PUT", first.subscription, {
+    "X-Owner-Device-Kind": "iphone",
+  });
+  await h.api("/subscription", "PUT", second.subscription, {
+    "X-Owner-Device-Kind": "ipad",
+  });
+  const origin = "https://stage.example.test";
+  const url = origin + "/owner/dispositivi";
+  const secret = crypto.randomUUID();
+  const env = {
+    ...h.env,
+    OWNER_PANEL_ORIGIN: origin,
+    OWNER_PANEL_SECRET: secret,
+    OWNER_PUSH_REGISTRY: {
+      idFromName: (name: string) => name,
+      get: () => ({
+        fetch: (href: string, init?: RequestInit) =>
+          h.fetch(new Request(href, init)),
+      }),
+    },
+  };
+  const auth = { Authorization: "Basic " + btoa("owner:" + secret) };
+  expect((await routeStageDevices(new Request(url), env))?.status).toBe(401);
+  const get = (href = url) =>
+    routeStageDevices(new Request(href, { headers: auth }), env);
+  const body = await (await get())?.text();
+  expect(body).toContain("iPhone");
+  expect(body).toContain("iPad");
+  expect(body).not.toContain(first.subscription.endpoint);
+  expect(body).not.toContain(second.subscription.keys.auth);
+  const id = body!.match(/name="deviceId" value="([^"]+)"/)![1];
+  const remove = (
+    from = origin,
+    input = new URLSearchParams({ deviceId: id }),
+  ) =>
+    routeStageDevices(
+      new Request(url, {
+        method: "POST",
+        headers: { ...auth, Origin: from },
+        body: input,
+      }),
+      env,
+    );
+  expect((await remove("https://other.example.test"))?.status).toBe(403);
+  expect(
+    (
+      await remove(
+        origin,
+        new URLSearchParams([
+          ["deviceId", id],
+          ["deviceId", id],
+        ]),
+      )
+    )?.status,
+  ).toBe(400);
+  expect(await (await get())?.text()).toContain("iPhone");
+  const removed = await remove();
+  expect(removed?.status).toBe(303);
+  const result = await (
+    await get(origin + removed!.headers.get("Location"))
+  )?.text();
+  expect(result).toContain("Dispositivo rimosso");
+  expect(result).toContain("iPad");
+  expect(result).not.toContain("iPhone");
 });
 it("enforces the five-device limit even under concurrent enrollment", async () => {
   const h = harness(),
