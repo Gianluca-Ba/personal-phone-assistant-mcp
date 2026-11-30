@@ -14,6 +14,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: node scripts/verify-owner-push-staging.mjs --local
       - run: npm run test:phone-voice
       - run: npm run test:voice-edge
       - run: npm run test:voice-campaign

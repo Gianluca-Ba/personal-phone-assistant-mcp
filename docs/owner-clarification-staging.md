@@ -2,6 +2,8 @@
 
 Il proprietario apre il pannello della singola chiamata e lo tiene visibile. Il pannello si aggiorna ogni tre secondi in attesa di una domanda. L’assistente può chiedere una volta se chiarire un costo, un’alternativa o una risposta ambigua. Il pannello offre due scelte: chiedere all’interlocutore il chiarimento specifico oppure concludere lasciando aperta la questione. La scelta non può autorizzare acquisti, divulgare dati o estendere il compito. In assenza di risposta entro 30 secondi il controllore richiede la chiusura rispettando il turno di parola e le protezioni sull’attesa.
 
+Su iPhone il prototipo HTTPS può anche aprire il pannello della singola domanda da un avviso. [Web app e notifiche di staging](notifiche-owner-staging.md)
+
 ## Prova locale
 
 Dalla cartella del progetto, in zsh, scegli una password di prova dedicata di almeno 32 caratteri.

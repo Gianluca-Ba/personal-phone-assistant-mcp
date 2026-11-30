@@ -4,6 +4,8 @@ Il prototipo aggiunge Web Push al pannello autenticato della chiamata outbound. 
 
 ## Usare la web app
 
+Il prototipo HTTPS è disponibile nel [pannello di staging](https://ppa-owner-push-staging.barsaglini-gianluca.workers.dev/owner/). Sul Mac del proprietario la password dedicata è nel file privato `~/.config/personal-phone-assistant/staging-push/owner-password`.
+
 1. Aprire in Safari su iPhone con iOS 16.4 o successivo l’indirizzo di staging che termina in `/owner/`. Per entrare usare l’utente `owner` e la password dedicata fornita localmente. Il login di produzione e le credenziali Apple sono separati da questo accesso.
 2. Dal menu Condividi scegliere **Aggiungi alla schermata Home**. Aprire la nuova icona. Il manifest usa `display: standalone`, un identificativo stabile e icone locali. L’app continua a funzionare come pannello anche senza il permesso notifiche.
 3. Toccare **Attiva su questo dispositivo** e consentire l’operazione nella finestra di iOS. La richiesta di iscrizione parte dal gesto dell’utente. La revoca nell’app rimuove l’iscrizione lato server e dal browser. La registrazione è riservata a un solo dispositivo per proprietario. Se si collega un secondo dispositivo, il precedente perde la possibilità di ricevere nuovi invii. Il primo non può revocare l’iscrizione del secondo.
@@ -16,6 +18,19 @@ La domanda viene pubblicata sul pannello prima del tentativo di notifica. Il ten
 Il protocollo usa payload `aes128gcm`, VAPID ES256, urgenza alta e `TTL: 0` per evitare l’accodamento presso il servizio quando il dispositivo è indisponibile. La procedura conserva le scadenze anche se il push non parte o il telefono è in Focus. La presentazione o la permanenza sullo schermo di un avviso già consegnato è sotto il controllo di iOS. Safari richiede di mostrare immediatamente una notifica visibile a ogni evento push ricevuto. Una revoca retroattiva garantita degli avvisi già consegnati non è disponibile. Il server resta l’autorità sulla possibilità di rispondere. [WebKit, Web Push su iOS e Focus](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/) · [Apple, consegna e obbligo di visibilità](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers)
 
 ## Isolamento e verifica
+
+Per ripetere la prova con dispositivi e chiamate simulati, dalla cartella del progetto eseguire i comandi seguenti. La verifica HTTPS usa solo l’installazione isolata registrata sul Mac e si ferma se trova già un’iscrizione. Il test browser richiede Playwright con Chromium e WebKit disponibili localmente. È possibile indicare l’installazione con `OWNER_PLAYWRIGHT`.
+
+```sh
+npx vitest run tests/owner-call-budget.test.ts tests/owner-push-{delivery,flow,ui}.test.ts
+node scripts/verify-owner-push-staging.mjs --local
+node tests/owner-push-browser.mjs
+node scripts/verify-owner-push-staging.mjs --https
+```
+
+Il 30 novembre 2026 su entrambe le istanze la registrazione sintetica ha prodotto un solo messaggio cifrato con TTL zero. Il form ha risposto con 303 alla prima scelta, 409 alla sua ripetizione, 403 al tentativo da un’altra origine e 410 alla scelta dopo la scadenza. La verifica ha rimosso la propria iscrizione. In Chromium sul dominio pubblicato sono stati verificati accesso al pannello, manifest standalone e service worker limitato a `/owner/`. I test browser locali coprono anche il tocco della notifica simulata e il percorso Home in WebKit con iPhone emulato.
+
+Per controllare versione e binding dell’installazione eseguire `node scripts/deploy-owner-push-staging.mjs --status`. Per ritirare il prototipo eseguire `node scripts/deploy-owner-push-staging.mjs --remove`: lo script verifica prima l’identità del Worker dedicato e poi la rimozione dei suoi namespace. I file con le credenziali locali rimangono nel profilo del proprietario.
 
 Le iscrizioni sono cifrate prima di essere scritte nel Durable Object di staging. La chiave di cifratura, la chiave di firma VAPID e la password del pannello sono separate. Le letture pubbliche servono manifest, service worker e icone. Home, configurazione, iscrizione, sostituzione e revoca richiedono la sessione del proprietario. I POST richiedono l’origine esatta. La consultazione della domanda e la sua scelta conservano le verifiche del pannello originale. Nessun token di approvazione è inserito in una notifica.
 
