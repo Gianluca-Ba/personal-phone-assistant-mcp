@@ -127,6 +127,15 @@ function currentOwnerProof(proof: OwnerProof | undefined, snapshot: Snapshot) {
 function fail(code: string): never {
   throw new Error(code);
 }
+async function sha256(value: string) {
+  const bytes = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value),
+  );
+  return Array.from(new Uint8Array(bytes), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
 function approvalTtl(env: OutboundEnv): number {
   const value = env.OUTBOUND_APPROVAL_TTL_MINUTES ?? "10";
   if (!/^[0-9]+$/.test(value)) fail("INVALID_APPROVAL_TTL");
@@ -205,26 +214,39 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       !this.allowed(input.destination)
     )
       fail("DESTINATION_OR_CREDENTIAL_DENIED");
-    const fingerprint = JSON.stringify({
+    const identity = JSON.stringify({
       input,
       owner: p.userId,
       clientId: p.clientId,
     });
-    const old = await this.ctx.storage.transaction(async (s) => {
-      const old = await s.get<{ fingerprint: string; result?: Snapshot }>(
-        "creation",
-      );
-      if (old) return old;
-      await s.put("creation", { fingerprint });
-      return null;
+    const fingerprint = await sha256(identity);
+    // Requests denied by the shared quota must not persist a per-key record.
+    // Serialize quota admission for this key so concurrent retries use one slot.
+    const admission = await this.ctx.blockConcurrencyWhile(async () => {
+      const previous = await this.ctx.storage.get<{
+        fingerprint: string;
+        result?: Snapshot;
+      }>("creation");
+      if (previous) return { previous };
+      try {
+        await this.quota(p, "create");
+      } catch (error) {
+        return { error };
+      }
+      await this.ctx.storage.put("creation", { fingerprint });
+      return { previous: null };
     });
+    if ("error" in admission) throw admission.error;
+    const old = admission.previous;
     if (old) {
-      if (old.fingerprint !== fingerprint) fail("IDEMPOTENCY_CONFLICT");
+      if (old.fingerprint !== fingerprint && old.fingerprint !== identity)
+        fail("IDEMPOTENCY_CONFLICT");
+      if (old.fingerprint === identity)
+        await this.ctx.storage.put("creation", { ...old, fingerprint });
       if (old.result) return old.result;
       fail("CREATION_OUTCOME_UNKNOWN");
     }
     try {
-      await this.quota(p, "create");
       const instructions = canonicalInstructions(input);
       const body = creationBody(input);
       const response = privateRoute
@@ -317,13 +339,7 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       expires_at,
       approval_nonce,
     });
-    const digest = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(canonical),
-    );
-    const request_digest = Array.from(new Uint8Array(digest), (b) =>
-      b.toString(16).padStart(2, "0"),
-    ).join("");
+    const request_digest = await sha256(canonical);
     const snapshot: Snapshot = {
       ...input,
       owner: p.userId,
