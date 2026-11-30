@@ -106,6 +106,44 @@ it("uses the authenticated call page to resolve expiry when a delayed notificati
   await sw.click(sw.notices[0].options.data);
   expect(sw.opened).toEqual([origin + "/owner/calls/" + active.requestId]);
 });
+it("shows a generic test notification and opens the fixed owner settings page", async () => {
+  const sw = await virtualWorker();
+  await sw.push({
+    type: "owner-test",
+    message: "private content",
+    requestId: active.requestId,
+    url: "https://unrelated.example.test/",
+  });
+  expect(sw.notices).toEqual([
+    {
+      title: "Assistente telefonico",
+      options: {
+        body: "Notifica di prova.",
+        icon: "/owner/icon-192.png",
+        data: { type: "owner-test" },
+      },
+    },
+  ]);
+  expect(sw.opened).toEqual([]);
+  await sw.click({
+    ...sw.notices[0].options.data,
+    url: "https://unrelated.example.test/",
+  });
+  expect(sw.closed()).toBe(1);
+  expect(sw.opened).toEqual([origin + "/owner/notifiche"]);
+});
+it("offers production notification controls only through the explicit settings asset", async () => {
+  expect(ownerPushAsset("/owner/notifiche")).toBeNull();
+  const page = ownerPushAsset("/owner/notifiche", {
+    notificationSettings: true,
+  });
+  expect(page.headers.get("Cache-Control")).toBe("no-store");
+  const body = await page.text();
+  expect(body).toContain("<h1>Notifiche</h1>");
+  expect(body).toContain('href="/owner/"');
+  expect(body).toContain('id="test-notification" hidden');
+  expect(body).not.toContain("Prova una domanda simulata");
+});
 it("serves a standalone owner-scoped app, correctly sized PNGs, and no offline caching of call decisions", async () => {
   const manifest = await ownerPushAsset("/owner/manifest.webmanifest").json();
   expect(manifest).toMatchObject({

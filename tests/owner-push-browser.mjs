@@ -18,13 +18,18 @@ const demoPath = "/owner/calls/" + randomUUID();
 const password = randomUUID();
 const enrolled = new Set();
 let nextDemoStatus;
+let manualTestMode = false;
+let nextTestStatus;
+const manualTestRequests = [];
 const calls = [];
 const server = createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url, "http://fixture.invalid").pathname;
-    const staticAsset = ownerPushAsset(pathname);
+    const staticAsset = ownerPushAsset(pathname, {
+      notificationSettings: true,
+    });
     if (
-      (pathname === "/owner/" || !staticAsset) &&
+      (["/owner/", "/owner/notifiche"].includes(pathname) || !staticAsset) &&
       req.headers.authorization !==
         "Basic " + Buffer.from("owner:" + password).toString("base64")
     ) {
@@ -54,7 +59,9 @@ const server = createServer(async (req, res) => {
     let body;
     switch (pathname) {
       case "/owner/push/config":
-        body = { publicKey: key, simulated: true, demoUrl: "/owner/push/demo" };
+        body = manualTestMode
+          ? { publicKey: key, simulated: false, testEnabled: true }
+          : { publicKey: key, simulated: true, demoUrl: "/owner/push/demo" };
         break;
       case "/owner/push/subscribe":
         assert.ok(
@@ -85,6 +92,16 @@ const server = createServer(async (req, res) => {
         }
         body = { panelUrl: demoPath };
         break;
+      case "/owner/push/test":
+        assert.ok(manualTestMode);
+        assert.deepEqual(data, { endpoint: iphoneEndpoint });
+        assert.ok(enrolled.has(data.endpoint));
+        manualTestRequests.push(data.endpoint);
+        if (nextTestStatus === 404 || nextTestStatus === 410)
+          enrolled.delete(data.endpoint);
+        res.writeHead(nextTestStatus ?? 202).end();
+        nextTestStatus = undefined;
+        return;
       default:
         res
           .writeHead(pathname === demoPath ? 200 : 404, {
@@ -329,6 +346,15 @@ async function iphone() {
     await page.screenshot({
       path: path.join(screenshotDirectory, "iphone.png"),
     });
+    manualTestMode = true;
+    await page.goto(origin + "/owner/notifiche");
+    await page
+      .getByText("Apri l’app dalla schermata Home per attivare gli avvisi.")
+      .waitFor();
+    assert.equal(await page.locator("#test-notification").isVisible(), false);
+    assert.deepEqual(manualTestRequests, []);
+    manualTestMode = false;
+    await page.goto(origin + "/owner/");
     await context.addInitScript(
       ({ endpoint }) => {
         // WebKit mobile emulation cannot install a real iOS Home Screen app.
@@ -416,12 +442,64 @@ async function iphone() {
       })
       .waitFor();
     assert.deepEqual([...enrolled], [desktopEndpoint]);
+
+    manualTestMode = true;
+    await page.goto(origin + "/owner/notifiche");
+    await page.getByRole("heading", { name: "Notifiche" }).waitFor();
+    const enable = page.getByRole("button", {
+      name: "Attiva su questo dispositivo",
+    });
+    const test = page.getByRole("button", { name: "Invia notifica di prova" });
+    await enable.waitFor();
+    assert.equal(await test.isVisible(), false);
+    await enable.tap();
+    await test.waitFor();
+    assert.deepEqual(manualTestRequests, []);
+    nextTestStatus = 429;
+    await test.tap();
+    await page
+      .getByText(
+        "La prova è momentaneamente limitata. Attendi prima di riprovare.",
+      )
+      .waitFor();
+    await test.tap();
+    await page
+      .getByText(
+        "Il servizio push ha accettato la prova. Controlla il Centro Notifiche di questo dispositivo.",
+      )
+      .waitFor();
+    assert.deepEqual(manualTestRequests, [iphoneEndpoint, iphoneEndpoint]);
+    nextTestStatus = 410;
+    await test.tap();
+    await page
+      .getByText("L’iscrizione è scaduta. Riattiva gli avvisi e riprova.")
+      .waitFor();
+    await enable.waitFor();
+    assert.equal(await test.isVisible(), false);
+    assert.deepEqual([...enrolled], [desktopEndpoint]);
+    assert.deepEqual(manualTestRequests, [
+      iphoneEndpoint,
+      iphoneEndpoint,
+      iphoneEndpoint,
+    ]);
+    await enable.tap();
+    await test.waitFor();
+    nextTestStatus = 404;
+    await test.tap();
+    await page
+      .getByText(
+        "Questo dispositivo non risulta più collegato. Verifica l’attivazione degli avvisi.",
+      )
+      .waitFor();
+    await enable.waitFor();
+    assert.deepEqual([...enrolled], [desktopEndpoint]);
   } finally {
     await browser.close();
   }
 }
 try {
   assert.equal((await fetch(origin + "/owner/")).status, 401);
+  assert.equal((await fetch(origin + "/owner/notifiche")).status, 401);
   await desktop();
   await iphone();
   console.log(
@@ -429,7 +507,7 @@ try {
       chromium:
         "opt-in, revoke, same-device status, demo error and retry, synthetic push and tap verified",
       webkit:
-        "iPhone Home installation guidance, concurrent enrollments, capacity handling and independent revocation verified",
+        "iPhone Home installation guidance, concurrent enrollments, capacity and independent revocation, explicit production test on this device only",
       actualPushes: 0,
       realCalls: 0,
     }),

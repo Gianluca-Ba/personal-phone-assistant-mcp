@@ -45,7 +45,7 @@ button{border:1px solid #a03735;background:transparent;color:#8a2b29;border-radi
   );
 }
 
-function renderDevices({ devices, limit }, removed, production) {
+function renderDevices({ devices, limit }, removed, production, pushEnabled) {
   const outcome = removed ? '<p role="status">Dispositivo rimosso.</p>' : "";
   const rows = devices
     .filter((device) => deviceId.test(device?.id ?? ""))
@@ -65,9 +65,11 @@ function renderDevices({ devices, limit }, removed, production) {
     outcome +
       (rows.length
         ? `<p>${rows.length} di ${Number(limit)} dispositivi collegati. Rimuovendo un dispositivo interrompi gli avvisi su quel dispositivo.</p><ul>${rows.join("")}</ul>`
-        : production
-          ? "<p>Nessun dispositivo collegato. Gli avvisi push sono in attesa del collaudo.</p>"
-          : "<p>Nessun dispositivo collegato. Attiva gli avvisi dalla home sul dispositivo che vuoi collegare.</p>"),
+        : pushEnabled
+          ? '<p>Nessun dispositivo collegato. Apri <a href="/owner/notifiche">Notifiche e test</a> dal dispositivo che vuoi collegare.</p>'
+          : production
+            ? "<p>Nessun dispositivo collegato. Gli avvisi push sono in attesa del collaudo.</p>"
+            : "<p>Nessun dispositivo collegato. Attiva gli avvisi dalla home sul dispositivo che vuoi collegare.</p>"),
   );
 }
 
@@ -134,6 +136,7 @@ async function routeDevices(request, env, production) {
         await result.json(),
         url.searchParams.get("removed") === "1",
         production,
+        production && env.OWNER_PUSH_TEST_ENABLED === "true",
       );
     }
     if (

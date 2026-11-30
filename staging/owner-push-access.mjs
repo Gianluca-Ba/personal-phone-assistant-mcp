@@ -10,6 +10,7 @@ const home = "/owner/";
 const access = home + "accesso";
 const passwordPath = home + "password";
 const devicePath = home + "dispositivi";
+const notificationsPath = home + "notifiche";
 const privateServices = new Set([
   home + "diagnostics/simulated",
   home + "monitor/state",
@@ -27,7 +28,8 @@ const privateHeaders = {
 
 function privatePage(path) {
   return (
-    [home, passwordPath, devicePath].includes(path) || callPath.test(path ?? "")
+    [home, passwordPath, devicePath, notificationsPath].includes(path) ||
+    callPath.test(path ?? "")
   );
 }
 

@@ -1,12 +1,13 @@
 // Deploy only the dedicated owner portal. Do not update the telephone Workers.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createECDH, randomBytes } from "node:crypto";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -26,7 +27,12 @@ const config = resolve("workers/owner/wrangler.jsonc");
 const secretFile = join(directory, "worker-secrets.json");
 const passwordFile = join(directory, "owner-password");
 const wrangler = resolve("node_modules/wrangler/bin/wrangler.js");
-const secretNames = ["OWNER_PANEL_SECRET", "OWNER_PUSH_STORAGE_KEY"];
+const baseSecrets = ["OWNER_PANEL_SECRET", "OWNER_PUSH_STORAGE_KEY"];
+const vapidSecrets = [
+  "OWNER_PUSH_VAPID_PRIVATE_KEY",
+  "OWNER_PUSH_VAPID_PUBLIC_KEY",
+];
+const secretNames = [...baseSecrets, ...vapidSecrets];
 const cli = (args) =>
   execFileSync(process.execPath, [wrangler, ...args], {
     encoding: "utf8",
@@ -64,11 +70,31 @@ function prepareSecrets() {
     );
   }
   const configured = JSON.parse(readFileSync(secretFile, "utf8"));
-  assert.deepEqual(Object.keys(configured).sort(), secretNames);
   assert.equal(
     configured.OWNER_PANEL_SECRET,
     readFileSync(passwordFile, "utf8").trim(),
   );
+  if (Object.keys(configured).length === baseSecrets.length) {
+    assert.deepEqual(Object.keys(configured).sort(), baseSecrets);
+    const vapid = createECDH("prime256v1");
+    vapid.generateKeys();
+    const raw = vapid.getPrivateKey();
+    const scalar = Buffer.alloc(32);
+    raw.copy(scalar, scalar.length - raw.length);
+    configured.OWNER_PUSH_VAPID_PRIVATE_KEY = scalar.toString("base64url");
+    configured.OWNER_PUSH_VAPID_PUBLIC_KEY = vapid
+      .getPublicKey()
+      .toString("base64url");
+    const temp = secretFile + "." + randomBytes(8).toString("hex");
+    writeFileSync(temp, JSON.stringify(configured), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    renameSync(temp, secretFile);
+  }
+  assert.deepEqual(Object.keys(configured).sort(), secretNames);
+  assert.match(configured.OWNER_PUSH_VAPID_PRIVATE_KEY, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(configured.OWNER_PUSH_VAPID_PUBLIC_KEY, /^[A-Za-z0-9_-]{87}$/);
 }
 
 async function run() {
@@ -105,20 +131,26 @@ async function run() {
   const origin = "https://" + name + "." + subdomain + ".workers.dev";
   const path = "/workers/scripts/" + name;
   const current = await read(path + "/settings");
-  function verify(settings) {
+  function verify(settings, allowLegacy = false) {
     const binding = (n) => settings.bindings.find((b) => b.name === n);
-    assert.deepEqual(settings.bindings.map((b) => b.name).sort(), [
+    const push = !!binding("OWNER_PUSH_TEST_ENABLED");
+    assert.ok(
+      push || allowLegacy,
+      "Owner notifications are not enabled in this version",
+    );
+    const names = [
       "DB",
       "OWNER_LIVE_DECISIONS",
       "OWNER_PANEL_ORIGIN",
-      "OWNER_PANEL_SECRET",
       "OWNER_PORTAL_MODE",
       "OWNER_PUSH_REGISTRY",
-      "OWNER_PUSH_STORAGE_KEY",
-    ]);
+      ...(push ? ["OWNER_PUSH_TEST_ENABLED", ...secretNames] : baseSecrets),
+    ];
+    assert.deepEqual(settings.bindings.map((b) => b.name).sort(), names.sort());
     assert.equal(binding("OWNER_PORTAL_MODE")?.text, "production");
     assert.equal(binding("OWNER_PANEL_ORIGIN")?.text, origin);
     assert.equal(binding("OWNER_LIVE_DECISIONS")?.text, "false");
+    if (push) assert.equal(binding("OWNER_PUSH_TEST_ENABLED")?.text, "true");
     assert.equal(
       binding("OWNER_PUSH_REGISTRY")?.class_name,
       "OwnerPortalRegistry",
@@ -129,12 +161,13 @@ async function run() {
     );
     assert.equal(binding("DB")?.type, "d1");
     assert.equal(binding("OWNER_VOICE"), undefined);
-    for (const n of secretNames) assert.equal(binding(n)?.type, "secret_text");
+    for (const n of push ? secretNames : baseSecrets)
+      assert.equal(binding(n)?.type, "secret_text");
     assert.notEqual(settings.observability?.enabled, true);
     assert.notEqual(settings.logpush, true);
   }
   if (current.ok) {
-    verify((await current.json()).result);
+    verify((await current.json()).result, action === "--deploy");
     if (action === "--deploy")
       assert.ok(
         existsSync(secretFile),

@@ -4,6 +4,10 @@ import { routeProductionPasswordInternal } from "../../../staging/owner-push-pas
 import { OWNER_PANEL_FORM_MAX_BYTES } from "../../voice/src/owner-panel.mjs";
 import { OwnerPushRegistry } from "../../voice/src/owner-push-registry.mjs";
 import { ownerPushAsset } from "../../voice/src/owner-push-ui.mjs";
+import {
+  productionPushAvailable,
+  routeProductionNotifications,
+} from "./notification-routes.mjs";
 
 const noStore = {
   "Cache-Control": "no-store",
@@ -13,7 +17,7 @@ const noStore = {
 const callPage =
   /^\/owner\/calls\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const assets =
-  /^\/owner\/(?:manifest\.webmanifest|sw\.js|icon-(?:180|192|512)\.png)$/;
+  /^\/owner\/(?:manifest\.webmanifest|app\.js|sw\.js|icon-(?:180|192|512)\.png)$/;
 const counters = [
   ["awaitingApproval", "Richieste recenti da approvare"],
   ["dialing", "Avvii in corso"],
@@ -53,13 +57,15 @@ async function overview(env) {
   );
 }
 
-function portalPage(values, liveDecisions) {
+function portalPage(values, liveDecisions, pushAvailable) {
   const summary = values
     ? `<dl>${counters.map(([key, label]) => `<div><dt>${label}</dt><dd id="${key}">${values[key]}</dd></div>`).join("")}</dl>`
     : '<p id="unavailable">Dati temporaneamente non disponibili.</p>';
   const notice = liveDecisions
     ? "Le domande durante la chiamata arrivano nel pannello riservato della singola richiesta."
-    : "Le risposte in diretta durante la chiamata e gli avvisi push sono in attesa del collaudo.";
+    : pushAvailable
+      ? "Dal menu puoi attivare le notifiche e provare un avviso. Le risposte in diretta durante la chiamata sono in attesa del collaudo."
+      : "Le risposte in diretta durante la chiamata e gli avvisi push sono in attesa del collaudo.";
   return new Response(
     `<!doctype html><html lang="it"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -82,6 +88,7 @@ small{color:#465c57}:focus-visible{outline:3px solid #a85c1b;outline-offset:2px}
 </style><script src="/owner/status.js" defer></script></head>
 <body><main><header><p><img src="/owner/icon-192.png" alt="">Assistente telefonico</p>
 <details><summary>Menu</summary><nav aria-label="Gestisci il pannello">
+${pushAvailable ? '<a href="/owner/notifiche">Notifiche e test</a>' : ""}
 <a href="/owner/dispositivi">Dispositivi collegati</a><a href="/owner/password">Cambia password</a>
 </nav></details></header>
 <h1>Stato delle chiamate</h1><p>${notice}</p>
@@ -221,6 +228,8 @@ export default {
       });
     const access = await productionOwnerAccess(request, url, env);
     if (access instanceof Response) return access;
+    const notifications = await routeProductionNotifications(access, url, env);
+    if (notifications) return notifications;
     const devices = await routeProductionDevices(access, env);
     if (devices) return devices;
     if (callPage.test(path)) return callDecision(access, url, env);
@@ -236,6 +245,7 @@ export default {
     return portalPage(
       values,
       env.OWNER_LIVE_DECISIONS === "true" && !!env.OWNER_VOICE,
+      productionPushAvailable(env),
     );
   },
 };
@@ -252,6 +262,6 @@ export class OwnerPortalRegistry extends OwnerPushRegistry {
     if (credential) return credential;
     if (request.url === "https://owner-push.internal/subscription/devices")
       return this.manageDevices(request);
-    return text("Pagina non trovata.", 404);
+    return super.fetch(request);
   }
 }

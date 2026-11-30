@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createECDH, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createTestHarness } from "wrangler";
 
@@ -7,6 +7,11 @@ const origin = "https://owner-prod.example.test";
 const password = randomBytes(32).toString("base64url");
 const dbId = "00000000-0000-4000-8000-000000000867";
 const callPath = "/owner/calls/" + randomUUID();
+const vapid = createECDH("prime256v1");
+const publicKey = vapid.generateKeys().toString("base64url");
+const rawVapid = vapid.getPrivateKey();
+const vapidScalar = Buffer.alloc(32);
+rawVapid.copy(vapidScalar, vapidScalar.length - rawVapid.length);
 const harness = createTestHarness({
   workers: [
     {
@@ -21,6 +26,9 @@ const harness = createTestHarness({
           OWNER_PANEL_SECRET: password,
           OWNER_PUSH_STORAGE_KEY: randomBytes(32).toString("base64url"),
           OWNER_LIVE_DECISIONS: "false",
+          OWNER_PUSH_TEST_ENABLED: "true",
+          OWNER_PUSH_VAPID_PUBLIC_KEY: publicKey,
+          OWNER_PUSH_VAPID_PRIVATE_KEY: vapidScalar.toString("base64url"),
         },
         d1_databases: [
           {
@@ -150,7 +158,8 @@ it("serves an installable manifest and protects the real outbound aggregate", as
   const homeHtml = await home.text();
   expect(home.headers.get("Cache-Control")).toBe("no-store");
   expect(homeHtml).toContain("Stato delle chiamate");
-  expect(homeHtml).toContain("avvisi push sono in attesa del collaudo");
+  expect(homeHtml).toContain("Notifiche e test");
+  expect(homeHtml).toContain("chiamata sono in attesa del collaudo");
   expect(homeHtml).not.toContain("private");
   expect(homeHtml).not.toContain("+81456789000");
   const status = await get("/owner/status", headers);
@@ -180,8 +189,73 @@ it("serves an installable manifest and protects the real outbound aggregate", as
     (await post(callPath, { choice: "accept_booking" }, cookie)).status,
   ).toBe(503);
   expect((await post("/owner/push/demo", {}, cookie)).status).toBe(404);
-  expect((await post("/owner/push/subscribe", {}, cookie)).status).toBe(404);
+  expect((await post("/owner/push/subscribe", {}, cookie)).status).toBe(403);
   expect((await get("/stage-password/state", headers)).status).toBe(404);
+});
+
+it("requires a session and same-origin owner gesture for device enrollment and directs test delivery only to a known device", async () => {
+  expect((await get("/owner/notifiche")).headers.get("Location")).toContain(
+    "next=%2Fowner%2Fnotifiche",
+  );
+  expect((await get("/owner/push/config")).status).toBe(401);
+  const cookie = session(await signIn(password));
+  const headers = { Cookie: cookie };
+  const settings = await get("/owner/notifiche", headers);
+  expect(settings.status).toBe(200);
+  expect(await settings.text()).toContain("Invia notifica di prova");
+  expect(await (await get("/owner/push/config", headers)).json()).toEqual({
+    publicKey,
+    simulated: false,
+    testEnabled: true,
+  });
+  expect((await get("/owner/push/test", headers)).status).toBe(405);
+  const jsonPost = (
+    operation: string,
+    data: Record<string, unknown>,
+    from = origin,
+  ) =>
+    worker.fetch(origin + "/owner/push/" + operation, {
+      method: "POST",
+      headers: {
+        Cookie: cookie,
+        Origin: from,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (iPhone)",
+      },
+      body: JSON.stringify(data),
+    });
+  const endpoint = "https://web.push.apple.com/fixture-" + randomUUID();
+  // An unregistered test target always fails before the external transport.
+  expect((await jsonPost("test", { endpoint })).status).toBe(404);
+  expect(
+    (await jsonPost("test", { endpoint }, "https://other.example.test")).status,
+  ).toBe(403);
+  expect(
+    (await jsonPost("test", { endpoint, message: "untrusted" })).status,
+  ).toBe(400);
+
+  const device = createECDH("prime256v1");
+  const subscribed = await jsonPost("subscribe", {
+    subscription: {
+      endpoint,
+      expirationTime: null,
+      keys: {
+        p256dh: device.generateKeys().toString("base64url"),
+        auth: randomBytes(16).toString("base64url"),
+      },
+    },
+  });
+  expect(subscribed.status).toBe(204);
+  expect(await (await jsonPost("status", { endpoint })).json()).toEqual({
+    subscribed: true,
+  });
+  const devicePage = await (await get("/owner/dispositivi", headers)).text();
+  expect(devicePage).toContain("iPhone");
+  expect(devicePage).not.toContain(endpoint);
+  expect((await jsonPost("unsubscribe", { endpoint })).status).toBe(204);
+  expect(await (await jsonPost("status", { endpoint })).json()).toEqual({
+    subscribed: false,
+  });
 });
 
 it("rotates the production password and invalidates the existing owner session", async () => {

@@ -1,8 +1,9 @@
 // Private single-owner Durable Object. Public authentication and same-origin
-// checks happen in the staging panel. This object exposes no public route.
+// checks happen in the owner panel. This object exposes no public route.
 import {
   applePushEndpoint,
   createPushRequest,
+  createTestPushRequest,
   createVapidTicket,
   decodePushKey,
   validatePushSubscription,
@@ -12,6 +13,11 @@ const deviceKey = "device";
 const deviceLimit = 5;
 const attemptsKey = "recent-attempts";
 const pilotKey = "apple-pilot-consumed";
+const manualAttemptsKey = "manual-test-attempts/v1";
+const manualTicketKey = "manual-test-vapid/v1";
+const manualCooldown = 30000;
+const manualWindow = 60 * 60000;
+const manualHourlyLimit = 8;
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 const knownKinds = Object.freeze(["iphone", "ipad", "mac"]);
 const deviceId = (row) => row.id ?? row.revision;
@@ -20,6 +26,9 @@ const reply = (status) =>
 const state = (subscribed) =>
   Response.json({ subscribed }, { headers: { "Cache-Control": "no-store" } });
 const aad = new TextEncoder().encode("owner-push:primary/device/v1");
+const ticketAad = new TextEncoder().encode(
+  "owner-push:primary/manual-ticket/v1",
+);
 
 async function parseSmallJson(request) {
   if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json")
@@ -63,12 +72,12 @@ export class OwnerPushRegistry {
       ["encrypt", "decrypt"],
     );
   }
-  async seal(device) {
+  async seal(value, domain = aad) {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const cipher = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: aad },
+      { name: "AES-GCM", iv, additionalData: domain },
       await this.deviceCipher(),
-      new TextEncoder().encode(JSON.stringify(device)),
+      new TextEncoder().encode(JSON.stringify(value)),
     );
     return {
       revision: crypto.randomUUID(),
@@ -76,12 +85,12 @@ export class OwnerPushRegistry {
       ciphertext: Buffer.from(cipher).toString("base64url"),
     };
   }
-  async open(row) {
+  async open(row, domain = aad) {
     const plain = await crypto.subtle.decrypt(
       {
         name: "AES-GCM",
         iv: Buffer.from(row.iv, "base64url"),
-        additionalData: aad,
+        additionalData: domain,
       },
       await this.deviceCipher(),
       Buffer.from(row.ciphertext, "base64url"),
@@ -161,16 +170,18 @@ export class OwnerPushRegistry {
   async fetch(request) {
     const u = new URL(request.url),
       env = this.env;
-    if (
-      u.origin !== "https://owner-push.internal" ||
-      u.search ||
-      env.OWNER_CLARIFICATION_MODE !== "staging" ||
-      env.OWNER_PUSH_MODE !== "staging"
-    )
+    const production = env.OWNER_PORTAL_MODE === "production";
+    const enabled = production
+      ? env.OWNER_PUSH_TEST_ENABLED === "true"
+      : env.OWNER_CLARIFICATION_MODE === "staging" &&
+        env.OWNER_PUSH_MODE === "staging";
+    if (u.origin !== "https://owner-push.internal" || u.search || !enabled)
       return reply(404);
     const path = u.pathname;
-    if (path === "/subscription/devices") return this.manageDevices(request);
-    if (!["/subscription", "/subscription/status", "/notify"].includes(path))
+    if (!production && path === "/subscription/devices")
+      return this.manageDevices(request);
+    const action = production ? "/subscription/test" : "/notify";
+    if (!["/subscription", "/subscription/status", action].includes(path))
       return reply(404);
     if (
       path === "/subscription"
@@ -188,6 +199,11 @@ export class OwnerPushRegistry {
     }
     try {
       if (path === "/notify") return await this.notify(input);
+      if (path === "/subscription/test") {
+        if (!input || Object.keys(input).length !== 1) return reply(400);
+        const endpoint = applePushEndpoint(input.endpoint);
+        return endpoint ? await this.sendManualTest(endpoint) : reply(400);
+      }
       if (request.method === "PUT") {
         let device;
         try {
@@ -221,6 +237,83 @@ export class OwnerPushRegistry {
       return reply(503);
     }
   }
+
+  async manualVapidTicket(now) {
+    const publicKey = this.env.OWNER_PUSH_VAPID_PUBLIC_KEY;
+    const stored = await this.storage.get(manualTicketKey);
+    if (stored && stored.publicKey === publicKey) {
+      const ticket = await this.open(stored, ticketAad);
+      if (ticket.renewAt > now) return ticket;
+    }
+    const ticket = await createVapidTicket(
+      {
+        ...this.env,
+        OWNER_PUSH_VAPID_SUBJECT: this.env.OWNER_PANEL_ORIGIN + "/owner/",
+      },
+      now,
+    );
+    const sealed = await this.seal(ticket, ticketAad);
+    await this.storage.put(manualTicketKey, { ...sealed, publicKey });
+    return ticket;
+  }
+
+  async sendManualTest(endpoint) {
+    const { active } = await this.devices();
+    const saved = active.find(({ device }) => device.endpoint === endpoint);
+    if (!saved) return reply(404);
+
+    // Charge the attempt under the owner's global limit. An uncertain push is
+    // never retried, including when the caller repeats the request.
+    const reservation = await this.storage.transaction(async (tx) => {
+      const now = this.now();
+      const rows = await this.deviceRows(tx);
+      if (
+        !rows.some((row) => row.revision === saved.row.revision) ||
+        (saved.device.expirationTime !== null &&
+          saved.device.expirationTime <= now)
+      )
+        return 404;
+      const attempts = ((await tx.get(manualAttemptsKey)) ?? []).filter(
+        (at) => at > now - manualWindow,
+      );
+      if (
+        attempts.length >= manualHourlyLimit ||
+        now - (attempts.at(-1) ?? -Infinity) < manualCooldown
+      )
+        return 429;
+      await tx.put(manualAttemptsKey, [...attempts, now]);
+      return 202;
+    });
+    if (reservation !== 202) return reply(reservation);
+
+    const ticket = await this.manualVapidTicket(this.now());
+    const packet = await createTestPushRequest(
+      endpoint,
+      saved.device,
+      ticket.authorization,
+    );
+    const rows = await this.deviceRows();
+    if (
+      !rows.some((row) => row.revision === saved.row.revision) ||
+      (saved.device.expirationTime !== null &&
+        saved.device.expirationTime <= this.now())
+    )
+      return reply(404);
+    const result = await fetch(packet, {
+      signal: AbortSignal.timeout(3000),
+      redirect: "manual",
+    });
+    await result.body?.cancel().catch(() => {});
+    if (result.status === 404 || result.status === 410) {
+      await this.removeMatchingDevice(
+        (row) => row.revision === saved.row.revision,
+      );
+      return reply(410);
+    }
+    if (result.status === 429) return reply(429);
+    return reply(result.status === 201 ? 202 : 503);
+  }
+
   async manageDevices(request) {
     if (!["GET", "DELETE"].includes(request.method)) return reply(405);
     try {

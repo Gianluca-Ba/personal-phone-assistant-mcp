@@ -25,5 +25,6 @@
     "OWNER_PORTAL_MODE": "production",
     "OWNER_PANEL_ORIGIN": "https://personal-phone-assistant-owner.barsaglini-gianluca.workers.dev",
     "OWNER_LIVE_DECISIONS": "false",
+    "OWNER_PUSH_TEST_ENABLED": "true",
   },
 }

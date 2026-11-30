@@ -25,11 +25,11 @@ const menu = `<details class="panel-menu">
 <a href="/owner/password">Cambia password</a>
 </nav></details>`;
 
-const page = (monitor) => `<!doctype html>
+const page = (monitor, notificationSettings = false) => `<!doctype html>
 <html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0a5b52"><link rel="manifest" crossorigin="use-credentials" href="/owner/manifest.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/owner/icon-180.png"><link rel="icon" href="/owner/icon-192.png">
-<title>Avvisi personali · Assistente telefonico</title>
+<title>${notificationSettings ? "Notifiche" : "Avvisi personali"} · Assistente telefonico</title>
 <style>
 :root{font-family:"DM Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#192f2d;background:#f8f7f3;color-scheme:light}
 *{box-sizing:border-box}body{margin:0;padding:clamp(1.25rem,5vw,3rem);padding-top:max(env(safe-area-inset-top),clamp(1.25rem,5vw,3rem))}
@@ -41,27 +41,35 @@ small{display:block;font-size:.9rem;line-height:1.55;color:#465c57;margin-top:1r
 .panel-header{display:flex;align-items:center;justify-content:space-between;gap:.7rem}.panel-menu{position:relative}.panel-menu summary{cursor:pointer;padding:.55rem .65rem;color:#0a5b52;font-weight:700;white-space:nowrap}.panel-menu nav{position:absolute;z-index:1;right:0;min-width:max-content;background:white;border:1px solid #cfd9d3;border-radius:.55rem;padding:.4rem}.panel-menu a{display:block;color:#07574e;padding:.7rem}.panel-menu summary:focus-visible{outline:3px solid #b66423}.monitor-status{color:#465c57}
 #follow-up-demo{color:#07574e;background:transparent;border:1px solid #88a39b;font-weight:600}
 .booking-demo{margin-top:1rem}.booking-demo summary{cursor:pointer;color:#07574e;font-weight:700;padding:.55rem 0}.booking-demo button{margin-top:.65rem;color:#07574e;background:transparent;border:1px solid #88a39b}
+.back-link{color:#07574e;font-weight:700}#test-notification{margin-top:1rem;color:#07574e;background:transparent;border:1px solid #88a39b}#test-status{margin:.8rem 0 0}
 </style>
 <script src="/owner/app.js" defer></script>${monitor ? '<script src="/owner/monitor.js" defer></script>' : ""}</head><body><main>
-<header class="panel-header"><div class="brand"><img src="/owner/icon-192.png" alt="">Assistente telefonico</div>${monitor ? menu : ""}</header><h1>Avvisi delle chiamate</h1>
+<header class="panel-header"><div class="brand"><img src="/owner/icon-192.png" alt="">Assistente telefonico</div>${monitor ? menu : ""}</header>${notificationSettings ? '<p><a class="back-link" href="/owner/">Torna al pannello</a></p><h1>Notifiche</h1>' : "<h1>Avvisi delle chiamate</h1>"}
  ${monitor ? '<p id="monitor-status" class="monitor-status" role="status">Verifica delle richieste in corso…</p>' : ""}
-<p>Ricevi un avviso su questo dispositivo quando l’assistente ha bisogno di una tua scelta durante una telefonata.</p>
+<p>${notificationSettings ? "Attiva gli avvisi su questo dispositivo e verifica la ricezione con una notifica di prova." : "Ricevi un avviso su questo dispositivo quando l’assistente ha bisogno di una tua scelta durante una telefonata."}</p>
 <section aria-labelledby="device"><p class="label" id="device">Questo dispositivo</p>
 <p id="state" aria-live="polite" role="status">Verifica delle notifiche in corso…</p><button type="button" id="action" hidden></button>
 <p id="install" hidden>Su iPhone o iPad con iOS 16.4 o successivo, apri Condividi, scegli «Aggiungi alla schermata Home» e avvia Assistente dalla nuova icona.</p>
-<noscript><p>Attiva JavaScript per gestire le notifiche di questo dispositivo.</p></noscript></section>
-<small id="simulation" hidden>Ambiente di prova. Gli invii sono simulati sul server. Il dispositivo può chiedere il permesso di ricevere notifiche.</small>
+<noscript><p>Attiva JavaScript per gestire le notifiche di questo dispositivo.</p></noscript>
+${notificationSettings ? '<button type="button" id="test-notification" hidden>Invia notifica di prova</button><p id="test-status" role="status" hidden></p>' : ""}</section>
+${
+  notificationSettings
+    ? ""
+    : `<small id="simulation" hidden>Ambiente di prova. Gli invii sono simulati sul server. Il dispositivo può chiedere il permesso di ricevere notifiche.</small>
 <button type="button" id="demo" hidden>Prova una domanda simulata</button>
 ${monitor ? '<button type="button" id="follow-up-demo" hidden>Prova due domande successive</button>' : ""}
 ${monitor ? '<details id="booking-demo" class="booking-demo" hidden><summary>Prova una prenotazione</summary><button type="button" data-booking="booking_free">Senza pagamento</button><button type="button" data-booking="booking_prepaid">Con pagamento anticipato</button></details>' : ""}
-<p id="demo-status" role="status" hidden></p></main></body></html>`;
+<p id="demo-status" role="status" hidden></p>`
+}</main></body></html>`;
 
 // Served as first-party JavaScript so the authenticated page needs no inline script.
 const app = String.raw`"use strict";
 const state = document.getElementById("state");
 const action = document.getElementById("action");
 const install = document.getElementById("install");
-let registration, subscription, serverKey, operation;
+let registration, subscription, serverKey, operation, testEnabled;
+const testButton = document.getElementById("test-notification");
+const testStatus = document.getElementById("test-status");
 const demo = document.getElementById("demo");
 const followUpDemo = document.getElementById("follow-up-demo");
 const bookingDemo = document.getElementById("booking-demo");
@@ -74,6 +82,7 @@ function display(message, label, next) {
   action.hidden = !label;
   action.disabled = false;
   action.textContent = label || "";
+  if (testButton) testButton.hidden = true;
 }
 async function api(path, data) {
   const options = { credentials: "same-origin", redirect: "error", cache: "no-store" };
@@ -120,6 +129,7 @@ function unsupportedDevice() {
 }
 function active() {
   display("Avvisi attivi su questo dispositivo.", "Disattiva su questo dispositivo", disable);
+  if (testButton) testButton.hidden = !testEnabled;
 }
 function inactive() {
   const blocked = localBlock();
@@ -159,6 +169,7 @@ async function enable() {
   active();
 }
 async function disable() {
+  if (testStatus) testStatus.hidden = true;
   if (subscription) {
     await api("unsubscribe", { endpoint: subscription.endpoint });
     if (!(await subscription.unsubscribe())) {
@@ -179,19 +190,22 @@ async function disable() {
 async function init() {
   display("Verifica delle notifiche in corso…");
   install.hidden = true;
-  demo.hidden = true;
+  if (demo) demo.hidden = true;
   if (followUpDemo) followUpDemo.hidden = true;
   if (bookingDemo) bookingDemo.hidden = true;
   try {
     const config = await (await api("config")).json();
-    document.getElementById("simulation").hidden = config.simulated !== true;
-    demo.hidden = config.demoUrl !== "/owner/push/demo";
-    if (followUpDemo) followUpDemo.hidden = demo.hidden || config.simulated !== true;
-    if (bookingDemo) bookingDemo.hidden = demo.hidden || config.simulated !== true;
-    demo.textContent =
-      config.simulated === false
-        ? "Prova un avviso sul mio iPhone"
-        : "Prova una domanda simulata";
+    testEnabled = config.testEnabled === true;
+    if (demo) {
+      document.getElementById("simulation").hidden = config.simulated !== true;
+      demo.hidden = config.demoUrl !== "/owner/push/demo";
+      if (followUpDemo) followUpDemo.hidden = demo.hidden || config.simulated !== true;
+      if (bookingDemo) bookingDemo.hidden = demo.hidden || config.simulated !== true;
+      demo.textContent =
+        config.simulated === false
+          ? "Prova un avviso sul mio iPhone"
+          : "Prova una domanda simulata";
+    }
     const appleMobile =
       /iPad|iPhone|iPod/.test(navigator.userAgent) ||
       (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -220,6 +234,10 @@ async function init() {
     registration = await navigator.serviceWorker.ready;
     if (registration.scope !== location.origin + "/owner/") throw Error("scope");
     subscription = await registration.pushManager.getSubscription();
+    if (localBlock()) {
+      inactive();
+      return;
+    }
     if (subscription && !appleSubscription(subscription)) {
       unsupportedDevice();
       return;
@@ -270,6 +288,42 @@ action.addEventListener("click", async () => {
     failure(e);
   }
 });
+testButton?.addEventListener("click", async () => {
+  if (!testEnabled || !subscription || testButton.hidden || testButton.disabled) return;
+  testButton.disabled = action.disabled = true;
+  testStatus.hidden = false;
+  testStatus.textContent = "Invio della notifica di prova…";
+  try {
+    await api("test", { endpoint: subscription.endpoint });
+    testStatus.textContent = "Il servizio push ha accettato la prova. Controlla il Centro Notifiche di questo dispositivo.";
+  } catch (error) {
+    if (error.status === 410) {
+      testStatus.textContent = "L’iscrizione è scaduta. Riattiva gli avvisi e riprova.";
+      if (await subscription.unsubscribe().catch(() => false)) {
+        subscription = null;
+        await init();
+      } else {
+        display(
+          "Rimuovi l’iscrizione scaduta prima di riattivare gli avvisi.",
+          "Rimuovi l’iscrizione scaduta",
+          disable,
+        );
+      }
+    } else if (error.status === 404) {
+      testStatus.textContent = "Questo dispositivo non risulta più collegato. Verifica l’attivazione degli avvisi.";
+      await init();
+    } else if (error.status === 401) {
+      testStatus.textContent = "Accedi di nuovo per inviare la prova.";
+      failure(error);
+    } else if (error.status === 429) {
+      testStatus.textContent = "La prova è momentaneamente limitata. Attendi prima di riprovare.";
+    } else {
+      testStatus.textContent = "Impossibile confermare l’invio della prova.";
+    }
+  } finally {
+    testButton.disabled = action.disabled = false;
+  }
+});
 async function startDemo(button, payload) {
   if (button.disabled || button.hidden) return;
   demo.disabled = true;
@@ -297,7 +351,7 @@ async function startDemo(button, payload) {
     for (const booking of bookingButtons) booking.disabled = false;
   }
 }
-demo.addEventListener("click", () => startDemo(demo, {}));
+demo?.addEventListener("click", () => startDemo(demo, {}));
 followUpDemo?.addEventListener("click", () =>
   startDemo(followUpDemo, { scenario: "follow_up" }),
 );
@@ -309,6 +363,7 @@ void init();`;
 
 const serviceWorker = String.raw`"use strict";
 function canonical(data) {
+  if (data?.type === "owner-test") return { type: "owner-test" };
   if (
     data?.type !== "owner-clarification" ||
     typeof data.requestId !== "string" ||
@@ -331,8 +386,8 @@ self.addEventListener("push", (event) => {
   // Safari requires a user-visible notification for every received push.
   // Only the authenticated page can establish whether a choice remains open.
   event.waitUntil(
-    self.registration.showNotification("Pannello privato", {
-      body: "Apri il pannello per verificare lo stato.",
+    self.registration.showNotification(data?.type === "owner-test" ? "Assistente telefonico" : "Pannello privato", {
+      body: data?.type === "owner-test" ? "Notifica di prova." : "Apri il pannello per verificare lo stato.",
       icon: "/owner/icon-192.png",
       data,
     }),
@@ -342,11 +397,14 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const call = canonical(event.notification.data);
   // Opening the canonical authenticated page rechecks the authoritative clock, including after late OS delivery.
-  const path = call ? "/owner/calls/" + call.requestId : "/owner/";
+  const path = call?.type === "owner-test" ? "/owner/notifiche" : call ? "/owner/calls/" + call.requestId : "/owner/";
   event.waitUntil(self.clients.openWindow(new URL(path, self.location.origin).href));
 });`;
 
-export function ownerPushAsset(pathname, { monitor = false } = {}) {
+export function ownerPushAsset(
+  pathname,
+  { monitor = false, notificationSettings = false } = {},
+) {
   const privacy = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -361,6 +419,8 @@ export function ownerPushAsset(pathname, { monitor = false } = {}) {
   }
   if (pathname === "/owner/")
     return respond(page(monitor), "text/html; charset=utf-8");
+  if (pathname === "/owner/notifiche" && notificationSettings)
+    return respond(page(false, true), "text/html; charset=utf-8");
   if (pathname === "/owner/monitor.js" && monitor)
     return respond(ownerMonitorScript, "text/javascript; charset=utf-8");
   if (pathname === "/owner/manifest.webmanifest")

@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createECDH,
   createDecipheriv,
@@ -688,4 +688,204 @@ it("blocks redirects from both the authoritative lookup and the push transport w
   expect((await h.api("/notify", "POST", second)).status).toBe(204);
   expect(h.mock).toHaveBeenCalledTimes(1);
   expect(h.check).toHaveBeenCalledTimes(2);
+});
+
+describe("production manual test notification", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function production() {
+    const h = harness();
+    const send = vi.fn(
+      async (_packet: Request, _init: RequestInit) =>
+        new Response(null, { status: 201 }),
+    );
+    vi.stubGlobal("fetch", send);
+    h.env.OWNER_PORTAL_MODE = "production";
+    h.env.OWNER_PUSH_TEST_ENABLED = "true";
+    h.env.OWNER_PANEL_ORIGIN = "https://owner.example.test";
+    return { ...h, send };
+  }
+
+  it("delivers a generic encrypted message only to the selected enrolled device", async () => {
+    const h = production();
+    const device = makeDevice();
+    const other = makeDevice();
+    for (const { subscription } of [device, other])
+      expect((await h.api("/subscription", "PUT", subscription)).status).toBe(
+        204,
+      );
+    const { endpoint } = device.subscription;
+    expect(
+      (await h.api("/subscription/status", "POST", { endpoint })).status,
+    ).toBe(200);
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(202);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    const [packet, options] = h.send.mock.calls[0];
+    expect(packet.url).toBe(endpoint);
+    expect(packet.redirect).toBe("manual");
+    expect(options.redirect).toBe("manual");
+    expect(options.signal).toBeInstanceOf(AbortSignal);
+    expect(packet.headers.get("TTL")).toBe("0");
+    expect(await readPush(packet, device)).toEqual({ type: "owner-test" });
+    const authorization = packet.headers.get("Authorization")!;
+    const jwtPayload = authorization.match(/^vapid t=[^.]+\.([^.]+)/)![1];
+    expect(
+      JSON.parse(Buffer.from(jwtPayload, "base64url").toString()),
+    ).toMatchObject({
+      aud: "https://web.push.apple.com",
+      sub: "https://owner.example.test/owner/",
+    });
+    expect(JSON.stringify([...h.store.entries])).not.toContain(endpoint);
+    expect(JSON.stringify([...h.store.entries])).not.toContain(authorization);
+    h.restart();
+    h.advance(30000);
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(202);
+    expect(h.send.mock.calls[1][0].headers.get("Authorization")).toBe(
+      authorization,
+    );
+    expect(h.check).not.toHaveBeenCalled();
+    expect(h.mock).not.toHaveBeenCalled();
+  });
+
+  it("requires the production flag, an enrolled Apple endpoint and the exact test request", async () => {
+    const h = production();
+    const { subscription } = makeDevice();
+    const { endpoint } = subscription;
+    h.env.OWNER_PUSH_TEST_ENABLED = "false";
+    expect((await h.api("/subscription", "PUT", subscription)).status).toBe(
+      404,
+    );
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(404);
+    h.env.OWNER_PUSH_TEST_ENABLED = "true";
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(404);
+    expect(
+      (
+        await h.api("/subscription/test", "POST", {
+          endpoint: "https://web.push.apple.com.example.test/token",
+        })
+      ).status,
+    ).toBe(400);
+    await h.api("/subscription", "PUT", subscription);
+    expect(
+      (
+        await h.api("/subscription/test", "POST", {
+          endpoint,
+          title: "override",
+        })
+      ).status,
+    ).toBe(400);
+    expect((await h.api("/subscription/test", "GET")).status).toBe(405);
+    expect((await h.api("/notify", "POST", h.event())).status).toBe(404);
+    expect((await h.api("/subscription", "DELETE", { endpoint })).status).toBe(
+      204,
+    );
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(404);
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it("limits concurrent attempts, restarts and repeated tests across devices", async () => {
+    const h = production();
+    const { subscription } = makeDevice();
+    const second = makeDevice().subscription;
+    await h.api("/subscription", "PUT", subscription);
+    await h.api("/subscription", "PUT", second);
+    const outcomes = await Promise.all(
+      [subscription, second].map(({ endpoint }) =>
+        h.api("/subscription/test", "POST", { endpoint }),
+      ),
+    );
+    expect(outcomes.map((response) => response.status).sort()).toEqual([
+      202, 429,
+    ]);
+    h.restart();
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint: second.endpoint }))
+        .status,
+    ).toBe(429);
+    for (let i = 0; i < 7; i++) {
+      h.advance(30000);
+      expect(
+        (
+          await h.api("/subscription/test", "POST", {
+            endpoint: second.endpoint,
+          })
+        ).status,
+      ).toBe(202);
+    }
+    h.advance(30000);
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint: second.endpoint }))
+        .status,
+    ).toBe(429);
+    expect(h.send).toHaveBeenCalledTimes(8);
+    h.advance(60 * 60000);
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint: second.endpoint }))
+        .status,
+    ).toBe(202);
+  });
+
+  it("treats redirects and uncertain failures as one rejected attempt", async () => {
+    const h = production();
+    const { subscription } = makeDevice();
+    await h.api("/subscription", "PUT", subscription);
+    const { endpoint } = subscription;
+    h.send.mockResolvedValueOnce(
+      Response.redirect("https://untrusted.test/", 307),
+    );
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(503);
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(429);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    h.advance(30000);
+    h.send.mockRejectedValueOnce(new Error("transport fixture"));
+    expect(
+      (await h.api("/subscription/test", "POST", { endpoint })).status,
+    ).toBe(503);
+    expect(h.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("removes only the selected subscription if the provider reports expiry", async () => {
+    const h = production();
+    const { subscription } = makeDevice();
+    const other = makeDevice().subscription;
+    await h.api("/subscription", "PUT", subscription);
+    await h.api("/subscription", "PUT", other);
+    h.send.mockResolvedValueOnce(new Response(null, { status: 410 }));
+    expect(
+      (
+        await h.api("/subscription/test", "POST", {
+          endpoint: subscription.endpoint,
+        })
+      ).status,
+    ).toBe(410);
+    expect(
+      await (
+        await h.api("/subscription/status", "POST", {
+          endpoint: subscription.endpoint,
+        })
+      ).json(),
+    ).toEqual({ subscribed: false });
+    expect(
+      await (
+        await h.api("/subscription/status", "POST", {
+          endpoint: other.endpoint,
+        })
+      ).json(),
+    ).toEqual({ subscribed: true });
+    expect(h.send).toHaveBeenCalledTimes(1);
+  });
 });

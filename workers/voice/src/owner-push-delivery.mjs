@@ -208,12 +208,27 @@ export async function createPushRequest(
   requestId,
   deadline,
 ) {
-  if (!applePushEndpoint(endpoint)) throw Error("Invalid delivery target");
-  const body = await encryptPush(subscription, {
+  return encryptedPushRequest(endpoint, subscription, authorization, {
     type: "owner-clarification",
     requestId,
     deadline,
   });
+}
+
+export function createTestPushRequest(endpoint, subscription, authorization) {
+  return encryptedPushRequest(endpoint, subscription, authorization, {
+    type: "owner-test",
+  });
+}
+
+async function encryptedPushRequest(
+  endpoint,
+  subscription,
+  authorization,
+  payload,
+) {
+  if (!applePushEndpoint(endpoint)) throw Error("Invalid delivery target");
+  const body = await encryptPush(subscription, payload);
   return new Request(endpoint, {
     method: "POST",
     redirect: "manual",

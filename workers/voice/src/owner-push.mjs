@@ -11,7 +11,7 @@ const empty = (status) =>
   new Response(null, { status, headers: privateHeaders });
 const json = (value) => Response.json(value, { headers: privateHeaders });
 
-function appleDeviceKind(request) {
+export function appleDeviceKind(request) {
   const agent = request.headers.get("User-Agent") ?? "";
   if (/iPhone|iPod/.test(agent)) return "iphone";
   if (agent.includes("iPad")) return "ipad";
@@ -19,7 +19,7 @@ function appleDeviceKind(request) {
   return null;
 }
 
-async function readSmallObject(request) {
+export async function readSmallObject(request) {
   if (Number(request.headers.get("Content-Length")) > 4096) return null;
   const reader = request.body?.getReader();
   if (!reader) return null;
