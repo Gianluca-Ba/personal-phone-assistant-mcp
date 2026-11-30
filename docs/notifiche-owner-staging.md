@@ -6,7 +6,7 @@ Il prototipo aggiunge Web Push al pannello autenticato della chiamata outbound. 
 
 Il prototipo HTTPS è disponibile nel [pannello di staging](https://ppa-owner-push-staging.barsaglini-gianluca.workers.dev/owner/). Sul Mac del proprietario la password dedicata è nel file privato `~/.config/personal-phone-assistant/staging-push/owner-password`.
 
-1. Aprire in Safari su iPhone con iOS 16.4 o successivo l’indirizzo di staging che termina in `/owner/`. Per entrare usare l’utente `owner` e la password dedicata fornita localmente. Il login di produzione e le credenziali Apple sono separati da questo accesso.
+1. Aprire in Safari su iPhone con iOS 16.4 o successivo il pannello di staging. Se compare il modulo **Accedi al pannello**, inserire la password dedicata fornita localmente. Il proprietario è già selezionato. Il login di produzione e le credenziali Apple sono separati da questo accesso.
 2. Dal menu Condividi scegliere **Aggiungi alla schermata Home**. Aprire la nuova icona. Il manifest usa `display: standalone`, un identificativo stabile e icone locali. L’app continua a funzionare come pannello anche senza il permesso notifiche.
 3. Toccare **Attiva su questo dispositivo** e consentire l’operazione nella finestra di iOS. Ripetere l’operazione sugli altri dispositivi, fino a un massimo di cinque. **Disattiva su questo dispositivo** rimuove soltanto l’iscrizione del dispositivo in uso. Ogni avviso può aprire la stessa domanda. Il pannello accetta una sola risposta, anche in caso di invii contemporanei.
 4. Nello staging pubblicato, **Prova una domanda simulata** avvia soltanto un esempio sintetico tramite POST autenticato. Il trasporto registrato sul Worker simula la consegna e impedisce ogni contatto con APNs. Una lettura della pagina o il tocco di un vecchio avviso non crea mai una domanda.
@@ -24,6 +24,7 @@ Per ripetere la prova con dispositivi e chiamate simulati, dalla cartella del pr
 ```sh
 npx vitest run tests/owner-call-budget.test.ts tests/owner-push-{delivery,flow,ui}.test.ts
 node scripts/verify-owner-push-staging.mjs --local
+node tests/owner-push-login-browser.mjs --local
 node tests/owner-push-browser.mjs
 node tests/owner-panel-browser.mjs
 node scripts/verify-owner-push-staging.mjs --https

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { createECDH, randomBytes, randomUUID } from "node:crypto";
+import { createECDH, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { createTestHarness } from "wrangler";
 
@@ -145,9 +145,72 @@ async function waitForCount(count) {
       (await diag()).lastNotifyStatus,
   );
 }
+async function checkBrowserLogin() {
+  const landing = await get("/owner/", {});
+  assert.equal(landing.status, 303);
+  assert.equal(
+    landing.headers.get("Location"),
+    "/owner/accesso?next=%2Fowner%2F",
+  );
+  assert.equal(landing.headers.get("WWW-Authenticate"), null);
+  const login = await get(landing.headers.get("Location"), {});
+  assert.equal(login.status, 200);
+  assert.match(await login.text(), /Password di staging/);
+  const submit = (password, next, from = origin) =>
+    send(origin + "/owner/accesso", {
+      method: "POST",
+      redirect: "manual",
+      headers: { Origin: from },
+      body: new URLSearchParams({ username: "owner", password, next }),
+    });
+  assert.equal((await submit(randomUUID(), "/owner/")).status, 401);
+  assert.equal(
+    (await submit(secret, "/owner/", "https://other.example.test")).status,
+    403,
+  );
+  const signedIn = await submit(secret, "https://other.example.test/");
+  assert.equal(signedIn.status, 303);
+  assert.equal(signedIn.headers.get("Location"), "/owner/");
+  const setCookie = signedIn.headers.get("Set-Cookie");
+  assert.match(setCookie, /^__Host-ppa-owner-stage=/);
+  for (const attribute of ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"])
+    assert.ok(setCookie.split("; ").includes(attribute));
+  const cookie = setCookie.split(";")[0];
+  assert.equal((await get("/owner/", { Cookie: cookie })).status, 200);
+  assert.equal(
+    (await get("/owner/push/config", { Cookie: cookie })).status,
+    200,
+  );
+  assert.equal(
+    (await get("/owner/push/config", { Cookie: cookie + "; " + cookie }))
+      .status,
+    401,
+  );
+  const tampered = cookie.replace(
+    /\.(\w)/,
+    (_, letter) => "." + (letter === "x" ? "y" : "x"),
+  );
+  assert.equal(
+    (await get("/owner/push/config", { Cookie: tampered })).status,
+    401,
+  );
+
+  const expired = Math.floor(Date.now() / 1000) - 1 + "." + randomUUID();
+  const mac = createHmac("sha256", secret)
+    .update("ppa/staging/owner-session/v1\n" + origin + "\n" + expired)
+    .digest("base64url");
+  assert.equal(
+    (
+      await get("/owner/push/config", {
+        Cookie: "__Host-ppa-owner-stage=" + expired + "." + mac,
+      })
+    ).status,
+    401,
+  );
+}
 async function test() {
   await prepare();
-  assert.equal((await get("/owner/", {})).status, 401);
+  await checkBrowserLogin();
   assert.equal((await get("/owner/diagnostics/simulated", {})).status, 401);
   assert.equal((await get("/webhooks/telnyx")).status, 404);
   assert.equal((await get("/pending/" + randomUUID())).status, 404);

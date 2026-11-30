@@ -8,6 +8,7 @@ import {
 import { routeOwnerPush } from "../workers/voice/src/owner-push.mjs";
 import { ownerPushPending } from "../workers/voice/src/owner-push-dispatch.mjs";
 import { OwnerPushRegistry } from "../workers/voice/src/owner-push-registry.mjs";
+import { stageMissingPage, stageOwnerAccess } from "./owner-push-access.mjs";
 
 const internal = "https://owner-push.internal";
 const receipt = "/simulated-receipt";
@@ -43,6 +44,9 @@ export default {
     const url = new URL(request.url);
     if (!stageMode(env) || url.origin !== env.OWNER_PANEL_ORIGIN)
       return response(404);
+    const access = await stageOwnerAccess(request, url, env);
+    if (access instanceof Response) return access;
+    request = access;
     if (url.pathname === "/owner/diagnostics/simulated") {
       if (!ownerAuthorized(request, env)) return response(401);
       if (request.method !== "GET") return response(405);
@@ -54,7 +58,7 @@ export default {
     return (
       (await routeOwnerPush(request, env)) ??
       (await routeOwnerPanel(request, env)) ??
-      response(404)
+      stageMissingPage()
     );
   },
 };
@@ -170,7 +174,12 @@ export class SyntheticPushCall extends DurableObject {
     if (url.origin !== this.env.OWNER_PANEL_ORIGIN || !panel)
       return response(404);
     if (!this.stage || this.stage.fixture.b.context.request_id !== panel[1])
-      return response(410);
+      return request.headers.has("X-Owner-Panel-State")
+        ? new Response("Prova terminata.", {
+            status: 410,
+            headers: { "Cache-Control": "no-store" },
+          })
+        : stageMissingPage(410);
     return this.stage.serve(request);
   }
 }
