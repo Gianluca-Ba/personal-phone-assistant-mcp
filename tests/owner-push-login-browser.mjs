@@ -344,7 +344,11 @@ try {
   await deepLink
     .getByText("Domanda di follow-up", { exact: true })
     .waitFor({ timeout: 9000 });
-  await deepLink.getByText(/Hai chiesto un chiarimento\./).waitFor();
+  await deepLink
+    .getByRole("region", { name: "Finora nella chiamata" })
+    .getByRole("listitem")
+    .filter({ hasText: "Hai risposto alla prima richiesta." })
+    .waitFor();
   assert.notEqual(observer.url(), firstOfTwo);
   assert.equal(observer.url(), deepLink.url());
   await deepLink
