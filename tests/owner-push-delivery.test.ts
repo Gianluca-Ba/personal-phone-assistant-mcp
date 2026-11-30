@@ -183,7 +183,7 @@ it("encrypts only generic decision routing for the subscribed device and signs a
   expect(h.sent).toHaveLength(1);
   const post = h.sent[0];
   expect(post.url).toBe("https://web.push.apple.com/simulated");
-  expect(post.redirect).toBe("error");
+  expect(post.redirect).toBe("manual");
   expect(post.method).toBe("POST");
   expect([
     post.headers.get("TTL"),
@@ -408,4 +408,26 @@ it("an ambiguous pilot dispatch remains consumed across replacement and restart"
   await h.api("/subscription", "PUT", makeDevice().subscription);
   expect((await h.api("/notify", "POST", h.event())).status).toBe(204);
   expect(pilot).toHaveBeenCalledTimes(1);
+});
+
+it("blocks redirects from both the authoritative lookup and the push transport without a second attempt", async () => {
+  const h = harness();
+  await h.api("/subscription", "PUT", makeDevice().subscription);
+  const location = "https://different.example.test/";
+  h.check.mockImplementationOnce(async (_url, options) => {
+    expect(options.redirect).toBe("manual");
+    return Response.redirect(location, 307);
+  });
+  const first = h.event();
+  expect((await h.api("/notify", "POST", first)).status).toBe(204);
+  expect(h.mock).not.toHaveBeenCalled();
+  h.mock.mockImplementationOnce(async (request) => {
+    expect(request.redirect).toBe("manual");
+    return Response.redirect(location, 308);
+  });
+  const second = h.event();
+  expect((await h.api("/notify", "POST", second)).status).toBe(503);
+  expect((await h.api("/notify", "POST", second)).status).toBe(204);
+  expect(h.mock).toHaveBeenCalledTimes(1);
+  expect(h.check).toHaveBeenCalledTimes(2);
 });

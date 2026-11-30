@@ -252,7 +252,7 @@ export class OwnerPushRegistry {
         .get(calls.idFromName(event.requestId))
         .fetch("https://owner-push.internal/pending/" + event.requestId, {
           headers: { "X-Owner-Decision": event.decisionId },
-          redirect: "error",
+          redirect: "manual",
           signal: AbortSignal.timeout(3000),
         });
       const dispatchAt = this.now();

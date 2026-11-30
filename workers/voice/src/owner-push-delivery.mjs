@@ -216,7 +216,7 @@ export async function createPushRequest(
   });
   return new Request(endpoint, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: {
       Authorization: authorization,
       TTL: "0",
