@@ -1,0 +1,411 @@
+import { expect, it, vi } from "vitest";
+import {
+  createECDH,
+  createDecipheriv,
+  createPublicKey,
+  hkdfSync,
+  randomBytes,
+  verify,
+} from "node:crypto";
+const { OwnerPushRegistry } = await import(
+  new URL("../workers/voice/src/owner-push-registry.mjs", import.meta.url).href
+);
+
+class Memory {
+  entries = new Map<string, any>();
+  locked = Promise.resolve();
+  async get(key: string) {
+    return structuredClone(this.entries.get(key));
+  }
+  async put(key: string, v: any) {
+    this.entries.set(key, structuredClone(v));
+  }
+  async delete(key: string) {
+    return this.entries.delete(key);
+  }
+  transaction(fn: (x: Memory) => Promise<any>) {
+    const result = this.locked.then(() => fn(this));
+    this.locked = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
+}
+const b64 = (b: Buffer) => b.toString("base64url");
+function makeDevice() {
+  const curve = createECDH("prime256v1");
+  const p256dh = b64(curve.generateKeys());
+  const auth = randomBytes(16);
+  return {
+    curve,
+    auth,
+    subscription: {
+      endpoint: "https://web.push.apple.com/" + b64(randomBytes(24)),
+      expirationTime: null as number | null,
+      keys: { p256dh, auth: b64(auth) },
+    },
+  };
+}
+function harness() {
+  const signer = createECDH("prime256v1");
+  const key = signer.generateKeys();
+  const sent: Request[] = [];
+  const liveEvents: string[] = [];
+  let seconds = 1_800_000_000_000;
+  const mock = vi.fn(async (r: Request) => {
+    sent.push(r);
+    return new Response(null, { status: 201 });
+  });
+  const check = vi.fn(async (url: string, options: any) => {
+    liveEvents.push(
+      String(new URL(url).pathname) + "/" + options.headers["X-Owner-Decision"],
+    );
+    return new Response(null, { status: 204 });
+  });
+  const env: any = {
+    OWNER_PUSH_STORAGE_KEY: b64(randomBytes(32)),
+    OWNER_PUSH_VAPID_PUBLIC_KEY: b64(key),
+    OWNER_PUSH_VAPID_PRIVATE_KEY: b64(
+      signer.getPrivateKey().length < 32
+        ? Buffer.concat([
+            Buffer.alloc(32 - signer.getPrivateKey().length),
+            signer.getPrivateKey(),
+          ])
+        : signer.getPrivateKey(),
+    ),
+    OWNER_PUSH_VAPID_SUBJECT: "https://owner.example.test/contact",
+    OWNER_CLARIFICATION_MODE: "staging",
+    OWNER_PUSH_MODE: "staging",
+    OWNER_PUSH_SINK: { fetch: mock },
+    VOICE_SESSIONS: {
+      idFromName: (n: string) => n,
+      get: () => ({ fetch: check }),
+    },
+  };
+  const store = new Memory();
+  const instance = () => {
+    const r = new OwnerPushRegistry({ storage: store }, env);
+    r.now = () => seconds;
+    return r;
+  };
+  let registry = instance();
+  function api(path: string, method: string, input?: any) {
+    return registry.fetch(
+      new Request("https://owner-push.internal" + path, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        ...(input == null ? {} : { body: JSON.stringify(input) }),
+      }),
+    );
+  }
+  function event() {
+    return {
+      requestId: crypto.randomUUID(),
+      decisionId: crypto.randomUUID(),
+      expiresAt: seconds + 30000,
+    };
+  }
+  return {
+    env,
+    store,
+    api,
+    sent,
+    liveEvents,
+    mock,
+    check,
+    signer,
+    event,
+    now: () => seconds,
+    advance: (n: number) => {
+      seconds += n;
+    },
+    restart: () => {
+      registry = instance();
+    },
+  };
+}
+
+// Independent receiver: Node ECDH/HKDF/AES decryption checks bytes from WebCrypto.
+async function readPush(
+  request: Request,
+  device: ReturnType<typeof makeDevice>,
+) {
+  const b = Buffer.from(await request.arrayBuffer());
+  const salt = b.subarray(0, 16);
+  expect(b.readUInt32BE(16)).toBe(4096);
+  expect(b[20]).toBe(65);
+  const asPublic = b.subarray(21, 86);
+  const shared = device.curve.computeSecret(asPublic);
+  const ikm = Buffer.from(
+    hkdfSync(
+      "sha256",
+      shared,
+      device.auth,
+      Buffer.concat([
+        Buffer.from("WebPush: info\0"),
+        device.curve.getPublicKey(),
+        asPublic,
+      ]),
+      32,
+    ),
+  );
+  const key = Buffer.from(
+    hkdfSync(
+      "sha256",
+      ikm,
+      salt,
+      Buffer.from("Content-Encoding: aes128gcm\0"),
+      16,
+    ),
+  );
+  const nonce = Buffer.from(
+    hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12),
+  );
+  const cipher = createDecipheriv("aes-128-gcm", key, nonce);
+  cipher.setAuthTag(b.subarray(-16));
+  const decoded = Buffer.concat([
+    cipher.update(b.subarray(86, -16)),
+    cipher.final(),
+  ]);
+  expect(decoded.at(-1)).toBe(2);
+  return JSON.parse(decoded.subarray(0, -1).toString("utf8"));
+}
+
+it("encrypts only generic decision routing for the subscribed device and signs an Apple VAPID ticket", async () => {
+  const h = harness(),
+    device = makeDevice(),
+    ev = h.event();
+  expect(
+    (await h.api("/subscription", "PUT", device.subscription)).status,
+  ).toBe(204);
+  expect((await h.api("/notify", "POST", ev)).status).toBe(202);
+  expect(h.sent).toHaveLength(1);
+  const post = h.sent[0];
+  expect(post.url).toBe("https://web.push.apple.com/simulated");
+  expect(post.redirect).toBe("error");
+  expect(post.method).toBe("POST");
+  expect([
+    post.headers.get("TTL"),
+    post.headers.get("Urgency"),
+    post.headers.get("Content-Encoding"),
+  ]).toEqual(["0", "high", "aes128gcm"]);
+  expect(await readPush(post, device)).toEqual({
+    type: "owner-clarification",
+    requestId: ev.requestId,
+    deadline: ev.expiresAt,
+  });
+  expect(h.liveEvents).toEqual([
+    "/pending/" + ev.requestId + "/" + ev.decisionId,
+  ]);
+  const auth = post.headers.get("Authorization")!;
+  const m = /^vapid t=([\w-]+)\.([\w-]+)\.([\w-]+), k=([\w-]+)$/.exec(auth)!;
+  expect(m[4]).toBe(h.env.OWNER_PUSH_VAPID_PUBLIC_KEY);
+  expect(JSON.parse(Buffer.from(m[1], "base64url").toString())).toMatchObject({
+    alg: "ES256",
+  });
+  const claims = JSON.parse(Buffer.from(m[2], "base64url").toString());
+  expect(claims).toEqual({
+    aud: "https://web.push.apple.com",
+    exp: Math.floor(h.now() / 1000) + 43200,
+    sub: h.env.OWNER_PUSH_VAPID_SUBJECT,
+  });
+  const point = h.signer.getPublicKey(),
+    key = createPublicKey({
+      format: "jwk",
+      key: {
+        kty: "EC",
+        crv: "P-256",
+        x: b64(point.subarray(1, 33)),
+        y: b64(point.subarray(33)),
+      },
+    });
+  expect(
+    verify(
+      "sha256",
+      Buffer.from(m[1] + "." + m[2]),
+      { key, dsaEncoding: "ieee-p1363" },
+      Buffer.from(m[3], "base64url"),
+    ),
+  ).toBe(true);
+  const stored = JSON.stringify([...h.store.entries.values()]);
+  for (const v of [
+    device.subscription.endpoint,
+    device.subscription.keys.p256dh,
+    device.subscription.keys.auth,
+    ev.requestId,
+    ev.decisionId,
+    auth,
+  ])
+    expect(stored).not.toContain(v);
+});
+
+it.each([
+  "https://other.example.test/device",
+  "https://web.push.apple.com:8443/device",
+  "https://web.push.apple.com/push?token=x",
+  "https://web.push.apple.com/%2fdevice",
+  "https://web.push.apple.com/../device",
+  "https://web.push.apple.com@domain.test/a",
+])(
+  "restricts enrollment to the one canonical Apple endpoint format",
+  async (endpoint) => {
+    const h = harness();
+    expect(
+      (
+        await h.api("/subscription", "PUT", {
+          ...makeDevice().subscription,
+          endpoint,
+        })
+      ).status,
+    ).toBe(400);
+    expect(h.store.entries.size).toBe(0);
+    expect(h.sent).toHaveLength(0);
+  },
+);
+it("verifies browser keys and refuses expired subscriptions", async () => {
+  const h = harness(),
+    d = makeDevice().subscription;
+  for (const input of [
+    { ...d, expirationTime: h.now() - 1 },
+    { ...d, keys: { ...d.keys, p256dh: b64(Buffer.alloc(65, 4)) } },
+    { ...d, keys: { ...d.keys, auth: "short" } },
+  ])
+    expect((await h.api("/subscription", "PUT", input)).status).toBe(400);
+  expect(h.store.entries.size).toBe(0);
+});
+it.each([404, 410])(
+  "removes only the subscription refused by the provider with %d",
+  async (status) => {
+    const h = harness(),
+      d = makeDevice().subscription;
+    await h.api("/subscription", "PUT", d);
+    h.mock.mockResolvedValueOnce(new Response(null, { status }));
+    expect((await h.api("/notify", "POST", h.event())).status).toBe(503);
+    expect(await (await h.api("/subscription", "GET")).json()).toEqual({
+      subscribed: false,
+    });
+  },
+);
+it("replaces one device without letting a stale unsubscribe or provider response erase its replacement", async () => {
+  const h = harness(),
+    d = makeDevice().subscription,
+    other = makeDevice().subscription;
+  await h.api("/subscription", "PUT", d);
+  h.mock.mockImplementationOnce(async () => {
+    await h.api("/subscription", "PUT", other);
+    return new Response(null, { status: 410 });
+  });
+  await h.api("/notify", "POST", h.event());
+  await h.api("/subscription", "DELETE", { endpoint: d.endpoint });
+  for (const [endpoint, subscribed] of [
+    [d.endpoint, false],
+    [other.endpoint, true],
+  ]) {
+    expect(
+      await (await h.api("/subscription/status", "POST", { endpoint })).json(),
+    ).toEqual({ subscribed });
+  }
+  await h.api("/subscription", "DELETE", { endpoint: other.endpoint });
+  expect(await (await h.api("/subscription", "GET")).json()).toEqual({
+    subscribed: false,
+  });
+});
+it("consumes duplicate events concurrently and across a new instance even after a transport failure", async () => {
+  const h = harness(),
+    ev = h.event();
+  await h.api("/subscription", "PUT", makeDevice().subscription);
+  h.mock.mockRejectedValueOnce(Error("synthetic timeout"));
+  const codes = await Promise.all(
+    Array.from(
+      { length: 7 },
+      async () => (await h.api("/notify", "POST", ev)).status,
+    ),
+  );
+  expect(codes.filter((c) => c === 503)).toHaveLength(1);
+  expect(h.mock).toHaveBeenCalledTimes(1);
+  h.restart();
+  expect((await h.api("/notify", "POST", ev)).status).toBe(204);
+  expect(h.mock).toHaveBeenCalledTimes(1);
+});
+it.each([
+  "expired",
+  "closed",
+  "expires while checking",
+  "device revoked while checking",
+])("never dispatches for %s", async (mode) => {
+  const h = harness(),
+    d = makeDevice().subscription,
+    ev = h.event();
+  await h.api("/subscription", "PUT", d);
+  if (mode === "expired") h.advance(30000);
+  h.check.mockImplementationOnce(async () => {
+    if (mode === "expires while checking") h.advance(30000);
+    if (mode === "device revoked while checking")
+      await h.api("/subscription", "DELETE", { endpoint: d.endpoint });
+    return new Response(null, { status: mode === "closed" ? 410 : 204 });
+  });
+  expect((await h.api("/notify", "POST", ev)).status).toBe(204);
+  expect(h.mock).not.toHaveBeenCalled();
+});
+it("a missing mode-specific binding never falls back to another transport", async () => {
+  const h = harness();
+  h.env.OWNER_PUSH_TRANSPORT = "apple-device-pilot";
+  await h.api("/subscription", "PUT", makeDevice().subscription);
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(503);
+  expect(h.mock).not.toHaveBeenCalled();
+  const pilot = vi.fn();
+  h.env.OWNER_PUSH_APPLE_PILOT = { fetch: pilot };
+  h.env.OWNER_PUSH_TRANSPORT = "simulated";
+  delete h.env.OWNER_PUSH_SINK;
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(503);
+  expect(pilot).not.toHaveBeenCalled();
+});
+it("the explicitly bound future pilot permits at most one dispatch across restarts", async () => {
+  const h = harness();
+  const d = makeDevice().subscription;
+  await h.api("/subscription", "PUT", d);
+  const pilot = vi.fn(async (req: Request) => {
+    expect(req.url).toBe(d.endpoint);
+    return new Response(null, { status: 201 });
+  });
+  h.env.OWNER_PUSH_TRANSPORT = "apple-device-pilot";
+  h.env.OWNER_PUSH_APPLE_PILOT = { fetch: pilot };
+  const codes = await Promise.all(
+    [h.event(), h.event()].map(
+      async (ev) => (await h.api("/notify", "POST", ev)).status,
+    ),
+  );
+  expect(codes.sort()).toEqual([202, 204]);
+  h.restart();
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(204);
+  expect(pilot).toHaveBeenCalledTimes(1);
+  expect(h.mock).not.toHaveBeenCalled();
+});
+
+it("a definitively cancelled decision preserves the single future pilot attempt", async () => {
+  const h = harness();
+  await h.api("/subscription", "PUT", makeDevice().subscription);
+  h.env.OWNER_PUSH_TRANSPORT = "apple-device-pilot";
+  const pilot = vi.fn(async () => new Response(null, { status: 201 }));
+  h.env.OWNER_PUSH_APPLE_PILOT = { fetch: pilot };
+  h.check.mockResolvedValueOnce(new Response(null, { status: 410 }));
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(204);
+  expect(pilot).not.toHaveBeenCalled();
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(202);
+  expect(pilot).toHaveBeenCalledTimes(1);
+});
+it("an ambiguous pilot dispatch remains consumed across replacement and restart", async () => {
+  const h = harness();
+  await h.api("/subscription", "PUT", makeDevice().subscription);
+  h.env.OWNER_PUSH_TRANSPORT = "apple-device-pilot";
+  const pilot = vi.fn(async () => {
+    throw Error("mock transport failure");
+  });
+  h.env.OWNER_PUSH_APPLE_PILOT = { fetch: pilot };
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(503);
+  h.restart();
+  await h.api("/subscription", "PUT", makeDevice().subscription);
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(204);
+  expect(pilot).toHaveBeenCalledTimes(1);
+});
