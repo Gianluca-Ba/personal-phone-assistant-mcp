@@ -54,3 +54,11 @@ Per ripetere una coppia 5/25 s con il modello hosted Kimi e senza copiare alcun 
 OWNER_TOOL_LANGUAGE=ja node --env-file=.dev.vars.voice scripts/probe-owner-tool-virtual.mjs --ws
 OWNER_TOOL_LANGUAGE=en OWNER_TOOL_MARKER=true node --env-file=.dev.vars.voice scripts/probe-owner-tool-virtual.mjs --ws
 ```
+
+## Disponibilità della domanda negli ultimi secondi
+
+Il controllore calcola il tempo trascorso dal timestamp di risposta autenticato del carrier. Il limite telefonico è 300 s. La domanda richiede 30 s per la scelta, fino a 5 s per la ricevuta del provider e un margine ordinario di 15 s per il congedo. L’ultimo inizio ammissibile è quindi a 250,000 s inclusi. Da 250,001 s il pannello non offre la scelta. Una richiesta di chiarimento in quel momento avvia la chiusura controllata con esito irrisolto. Il saluto conserva le protezioni di turno e di riproduzione; un riaggancio anticipato del destinatario può sempre interrompere la linea.
+
+Il POST del proprietario deve precedere la propria scadenza e la ricevuta deve precedere la fine della propria finestra di 5 s, anche tra due controlli periodici. Un riaggancio autenticato della tratta o la perdita del canale media chiudono la domanda anche mentre il callback applicativo è in corso. La risposta tardiva non produce un’istruzione al modello.
+
+Per riprodurre i confini e le corse in concorrenza senza una telefonata, eseguire `npx vitest run tests/owner-call-budget.test.ts tests/owner-clarification.test.ts`. Il collaudo outbound con una domanda al proprietario è distinto dalla futura verifica inbound dell’inoltro Rakuten su mancata risposta verso Telnyx. L’attivazione dell’inoltro è riferita dal proprietario; il transito di una chiamata inbound non è stato provato in questo intervento.

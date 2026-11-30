@@ -1,3 +1,7 @@
+import { SOFT_CLOSE_AFTER_MS } from "./contract.mjs";
+
+const OWNER_DECISION_MS = 30000;
+const PROVIDER_ACK_MS = 5000;
 // Staging owner choices can narrow an approved task but never grant more authority.
 const questions = Object.freeze({
   price_unclear: [
@@ -20,7 +24,7 @@ export const clarificationTool = {
   type: "client_side_tool",
   // Telnyx persists this on the outer tool. Its default expires while the
   // owner is reading the panel. Leave time to deliver the choice at 30 s.
-  timeout_ms: 35000,
+  timeout_ms: OWNER_DECISION_MS + PROVIDER_ACK_MS,
   client_side_tool: {
     name: "ask_owner_for_clarification",
     description:
@@ -55,28 +59,38 @@ export class OwnerClarification {
     this.now = now;
     this.toolCallId = null;
     this.outputSent = false;
+    this.ended = false;
+    this.insufficientTime = false;
   }
   get pending() {
     return this.question?.status === "waiting";
   }
   get stopping() {
-    return ["close", "expired", "provider_closed"].includes(
-      this.question?.status,
+    return (
+      !this.ended &&
+      (this.insufficientTime ||
+        ["close", "expired", "provider_closed"].includes(this.question?.status))
     );
   }
   get locked() {
     return (
-      this.pending || this.stopping || this.question?.status === "delivering"
+      this.ended ||
+      this.pending ||
+      this.stopping ||
+      this.question?.status === "delivering"
     );
   }
   get stopReason() {
+    if (this.insufficientTime) return "owner_decision_time_insufficient";
     if (this.question?.status === "provider_closed")
       return "owner_tool_unavailable";
     if (this.question?.status === "expired") return "owner_decision_expired";
     return "owner_requested_close";
   }
   providerCompleted(frame) {
-    if (!this.question || frame.tool_call?.id !== this.toolCallId) return;
+    if (this.ended || !this.question || frame.tool_call?.id !== this.toolCallId)
+      return;
+    this.expire();
     if (this.pending) {
       // Telnyx can emit "success" even when its own wait timed out. No
       // owner decision has been sent yet, so this completion is unusable.
@@ -88,17 +102,18 @@ export class OwnerClarification {
           : "provider_closed";
     }
   }
-  expire() {
-    if (this.pending && this.now() >= this.question.deadline)
-      this.finish("expired");
+  expire(now = this.now()) {
+    if (this.pending && now >= this.question.deadline) this.finish("expired");
     if (
       this.question?.status === "delivering" &&
-      this.now() >= this.question.ackDeadline
+      now >= this.question.ackDeadline
     )
       this.question.status = "provider_closed";
   }
-  begin(callId, args) {
+  begin(callId, args, answeredAt) {
     if (
+      this.ended ||
+      this.insufficientTime ||
       this.question ||
       !args ||
       typeof args.reason !== "string" ||
@@ -106,11 +121,23 @@ export class OwnerClarification {
       !Object.hasOwn(questions, args.reason)
     )
       return null;
+    const now = this.now();
+    const answered =
+      typeof answeredAt === "string" ? Date.parse(answeredAt) : NaN;
+    const softCloseAt = answered + SOFT_CLOSE_AFTER_MS;
+    if (
+      !Number.isFinite(answered) ||
+      answered > now ||
+      now + OWNER_DECISION_MS + PROVIDER_ACK_MS > softCloseAt
+    ) {
+      this.insufficientTime = true;
+      return null;
+    }
     const [title, clarifyLabel, instruction] = questions[args.reason];
     this.question = {
       callId,
       nonce: crypto.randomUUID(),
-      deadline: this.now() + 30000,
+      deadline: now + OWNER_DECISION_MS,
       status: "waiting",
       title,
       clarifyLabel,
@@ -118,19 +145,26 @@ export class OwnerClarification {
     };
     return new Promise((resolve) => {
       this.resume = resolve;
-      this.timer = setTimeout(() => this.finish("expired"), 30000);
+      this.timer = setTimeout(() => this.finish("expired"), OWNER_DECISION_MS);
     });
   }
-  finish(status) {
+  finish(status, now = this.now()) {
+    if (status === "ended") {
+      this.ended = true;
+      if (this.question?.status === "delivering")
+        this.question.status = "ended";
+    }
     if (!this.pending) return;
     this.question.status = status === "clarify" ? "delivering" : status;
-    if (status === "clarify") this.question.ackDeadline = this.now() + 5000;
+    if (status === "clarify") this.question.ackDeadline = now + PROVIDER_ACK_MS;
     clearTimeout(this.timer);
     this.resume(status);
     this.resume = null;
   }
   answer(callId, nonce, choice) {
-    this.expire();
+    if (this.ended || this.insufficientTime) return 410;
+    const now = this.now();
+    this.expire(now);
     const q = this.question;
     if (
       !q ||
@@ -141,7 +175,7 @@ export class OwnerClarification {
       return 400;
     if (!this.pending)
       return ["expired", "provider_closed"].includes(q.status) ? 410 : 409;
-    this.finish(choice);
+    this.finish(choice, now);
     return 200;
   }
 }
@@ -152,7 +186,7 @@ export async function handleClarificationTool(bridge, item, args) {
 
   // The same function call can be replayed by the provider. Only its original
   // waiter may produce a response; later commands cannot supersede the owner.
-  if (gate.toolCallId === item.call_id) return true;
+  if (gate.ended || gate.toolCallId === item.call_id) return true;
   let output = { ok: false, reason: "OWNER_DECISION_UNAVAILABLE" };
   if (
     isQuestion &&
@@ -164,12 +198,21 @@ export async function handleClarificationTool(bridge, item, args) {
     !bridge.controller?.closing &&
     bridge.context?.request_id
   ) {
-    const result = gate.begin(bridge.context.request_id, args);
+    const result = gate.begin(
+      bridge.context.request_id,
+      args,
+      bridge.context.answered_at,
+    );
+    if (gate.insufficientTime) {
+      gate.toolCallId = item.call_id;
+      bridge.requestControlledStop(gate.stopReason);
+    }
     if (result) {
       gate.toolCallId = item.call_id;
       bridge.suppressCurrentResponse("owner_clarification");
       const decision = await result;
       if (
+        gate.ended ||
         bridge.ended ||
         bridge.failing ||
         decision === "ended" ||
@@ -193,6 +236,7 @@ export async function handleClarificationTool(bridge, item, args) {
   }
   if (bridge.voice?.readyState === 1) {
     if (output.ok) {
+      gate.expire();
       if (gate.question.status !== "delivering") return true;
       gate.outputSent = true;
     }

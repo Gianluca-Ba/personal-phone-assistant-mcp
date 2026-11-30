@@ -46,6 +46,7 @@ import { PlaybackMarks } from "../../../scripts/jp-playback-marks.mjs";
 import { decodeMuLaw, MuLawEncoder } from "./audio.mjs";
 import {
   dialPayload,
+  SOFT_CLOSE_AFTER_MS,
   taskFingerprint,
   statusForEnd,
   carrierCause,
@@ -2036,7 +2037,7 @@ export class VoiceBridge {
       const answered = Date.parse(this.context.answered_at);
       if (
         Number.isFinite(answered) &&
-        this.now() - answered >= 285000 &&
+        this.now() - answered >= SOFT_CLOSE_AFTER_MS &&
         !this.context.controlled_close_requested &&
         !this.modelMustRemainSilent() &&
         !this.turnOpen &&
@@ -2662,6 +2663,7 @@ export class VoiceBridge {
     } else if (frame.event === "mark") this.marks.acknowledge(frame.mark?.name);
     else if (frame.event === "stop") {
       this.streamingStopped = true;
+      this.ownerClarification?.finish("ended");
       this.mediaStopTimer = setTimeout(() => {
         if (!this.ended) this.background(this.disconnected());
       }, 500);
@@ -3179,7 +3181,7 @@ export class VoiceBridge {
     }
   }
   async processWebhook(event) {
-    await this.load();
+    if (!this.context) await this.load();
     if (!this.context) return json({ error: "Unknown call" }, 404);
     if (String(event.payload?.connection_id) !== String(this.env.VOICE_APP_ID))
       return json({ error: "Connection mismatch" }, 403);
@@ -3199,7 +3201,17 @@ export class VoiceBridge {
         return json({ error: "Call leg mismatch" }, 403);
       this.context.call_leg_id = payload.call_leg_id;
     }
+    // The signature, request nonce, connection and known leg already match.
+    // Stop accepting owner replies before asynchronous D1/status delivery.
+    const hangup = event.event_type === "call.hangup";
+    if (
+      hangup &&
+      this.context.call_id &&
+      this.context.call_id === payload.call_control_id
+    )
+      this.ownerClarification?.finish("ended");
     await this.bindCall(payload.call_control_id);
+    if (hangup) this.ownerClarification?.finish("ended");
     if (
       (this.context.terminal_at || this.context.close_dispatched) &&
       event.event_type !== "call.hangup"
@@ -3349,6 +3361,7 @@ export class VoiceBridge {
     return json({ received: true });
   }
   async disconnected() {
+    this.ownerClarification?.finish("ended");
     if (this.ended) return;
     await this.load();
     if (!this.context?.call_id) {

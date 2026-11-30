@@ -1,4 +1,8 @@
 import { sha256 } from "./security.mjs";
+export const CALL_LIMIT_SECONDS = 300;
+export const FAREWELL_MARGIN_MS = 15000;
+export const SOFT_CLOSE_AFTER_MS =
+  CALL_LIMIT_SECONDS * 1000 - FAREWELL_MARGIN_MS;
 export function dialPayload(context, env) {
   if (
     !/^\d+$/.test(env.VOICE_APP_ID ?? "") ||
@@ -11,7 +15,7 @@ export function dialPayload(context, env) {
     to: context.destination,
     command_id: context.request_id,
     timeout_secs: 30,
-    time_limit_secs: 300,
+    time_limit_secs: CALL_LIMIT_SECONDS,
     record: "record-from-answer",
     record_channels: "dual",
     record_format: "mp3",
