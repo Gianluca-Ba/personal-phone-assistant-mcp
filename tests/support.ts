@@ -6,7 +6,12 @@ export async function login(
   secret: string,
   existingClientId?: string,
   exchangeVerifier?: string,
-  options: { keepSessions?: boolean; redirectUri?: string } = {},
+  options: {
+    keepSessions?: boolean;
+    redirectUri?: string;
+    renewableClient?: boolean;
+    allowOffline?: boolean;
+  } = {},
 ) {
   const issuer =
     "https://personal-phone-assistant-auth.barsaglini-gianluca.workers.dev";
@@ -29,6 +34,9 @@ export async function login(
           body: JSON.stringify({
             redirect_uris: [redirect],
             token_endpoint_auth_method: "none",
+            ...(options.renewableClient
+              ? { grant_types: ["authorization_code", "refresh_token"] }
+              : {}),
           }),
         })
       ).json();
@@ -68,6 +76,7 @@ export async function login(
       nonce,
       secret,
       ...(options.keepSessions ? { keep_sessions: "yes" } : {}),
+      ...(options.allowOffline ? { allow_offline: "yes" } : {}),
     }),
   });
   const code = new URL(approved.headers.get("location")).searchParams.get(

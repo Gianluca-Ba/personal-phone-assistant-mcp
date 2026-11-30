@@ -73,6 +73,29 @@ it.each(["calls:read", "calls:read calls:execute"])(
   },
 );
 
+it("preserves short access unless a refresh-capable client's owner opts in", async () => {
+  const unchecked = await login(
+    auth,
+    "calls:read",
+    secret,
+    undefined,
+    undefined,
+    { renewableClient: true },
+  );
+  expect(unchecked.scope).toBe("calls:read");
+  expect(unchecked.refresh_token).toBeUndefined();
+  const unsupported = await login(
+    auth,
+    "calls:read",
+    secret,
+    undefined,
+    undefined,
+    { allowOffline: true },
+  );
+  expect(unsupported.scope).toBe("calls:read");
+  expect(unsupported.refresh_token).toBeUndefined();
+});
+
 it.each([
   ["calls:read offline_access", 30 * 24 * 60 * 60],
   ["calls:read calls:execute offline_access", 24 * 60 * 60],

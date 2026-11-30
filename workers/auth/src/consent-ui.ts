@@ -27,6 +27,7 @@ export function consentDocument(
   client: ConsentDescription,
   scope: string[],
   handle: string,
+  offerOfflineAccess: boolean,
 ) {
   const items = scope
     .map(
@@ -39,6 +40,7 @@ export function consentDocument(
 <section aria-labelledby="app-title"><h2 id="app-title">App richiedente</h2><dl><div><dt>Applicazione</dt><dd>${escape(client.clientName)}</dd></div><div><dt>Ritorno a</dt><dd>${escape(client.redirectHost)}</dd></div></dl><p class="note">${client.clientDomain ? "Dominio verificato: " + escape(client.clientDomain) : "Il nome dell’applicazione è dichiarato dal client."}${client.redirectIsLoopback ? " Il collegamento torna a un’app sul dispositivo." : ""}</p></section>
 <section aria-labelledby="permissions-title"><h2 id="permissions-title">Permessi richiesti</h2><ul>${items}</ul></section>
 <form method="post" id="consent-form"><input type="hidden" name="nonce" value="${escape(handle)}"><label for="owner-secret">Segreto proprietario</label><input id="owner-secret" name="secret" type="password" required maxlength="256" autocomplete="current-password" spellcheck="false">
+${offerOfflineAccess ? '<label class="sessions"><input type="checkbox" name="allow_offline" value="yes"><span>Mantieni collegata questa sessione.<small>Consenti all’app di rinnovare l’accesso con gli stessi permessi. Se lasci la casella vuota, questo accesso scade dopo cinque minuti.</small></span></label>' : ""}
 <label class="sessions"><input type="checkbox" name="keep_sessions" value="yes"><span>Mantieni le altre sessioni di questa app.<small>Le sessioni mantenute conservano i loro permessi. Se lasci la casella vuota, questo accesso le sostituirà.</small></span></label>
 <p id="problem" class="problem" role="alert" tabindex="-1" hidden></p><button type="submit" id="allow">Autorizza accesso</button><button type="button" id="retry" hidden>Riprova l’accesso</button></form>
 <p id="status" role="status" aria-live="polite" tabindex="-1"></p>`,

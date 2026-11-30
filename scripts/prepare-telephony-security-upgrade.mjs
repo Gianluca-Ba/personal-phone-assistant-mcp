@@ -5,7 +5,12 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve, sep } from "node:path";
 import { patchPhoneSecurity } from "./patch-phone-security.mjs";
+import { patchPhoneAudit } from "./patch-phone-audit.mjs";
 import { hardenPhoneNotificationEgress } from "./patch-phone-notification-egress.mjs";
+import {
+  patchVoiceAuditBridge,
+  patchVoiceAuditIndex,
+} from "./patch-voice-audit.mjs";
 import {
   patchVoiceIngress,
   patchVoicePhoneStatus,
@@ -17,8 +22,9 @@ assert(
     mapPath &&
     configPath &&
     resultPath &&
-    (kind === "voice" || ["bridge", "drain", "locked"].includes(phase)),
-  "Usage: prepare-telephony-security-upgrade.mjs phone|voice PRIVATE_ACTIVE_MAP PRIVATE_CONFIG PRIVATE_OUTPUT bridge|drain|locked",
+    (kind === "voice" ||
+      ["bridge", "drain", "locked", "audit"].includes(phase)),
+  "Usage: prepare-telephony-security-upgrade.mjs phone|voice PRIVATE_ACTIVE_MAP PRIVATE_CONFIG PRIVATE_OUTPUT bridge|drain|locked|audit",
 );
 const privateRoot = resolve(".wrangler");
 const result = resolve(resultPath);
@@ -103,20 +109,37 @@ if (kind === "phone") {
     active && read(config.main) === active,
     "Phone config entry differs from deployed source",
   );
-  const candidate = patchPhoneSecurity(hardenPhoneNotificationEgress(active));
+  if (phase === "audit") {
+    assert.equal(vars?.OUTBOUND_LEGACY_SERVICE_API, "false");
+    assert.equal(vars?.OUTBOUND_LEGACY_STATUS_API, "false");
+  }
+  const candidate =
+    phase === "audit"
+      ? patchPhoneAudit(active)
+      : patchPhoneSecurity(hardenPhoneNotificationEgress(active));
   expected.set("phone.mjs", candidate);
-  for (const path of [
-    "workers/phone/src/security.mjs",
-    "workers/security/read-bounded-body.mjs",
-    "workers/security/outbound-consent.mjs",
-    "workers/notifications/src/provider.mjs",
-  ])
-    expected.set(path, read(path));
+  const updated =
+    phase === "audit"
+      ? [
+          "workers/phone/src/maintenance.mjs",
+          "workers/inbound/src/intake.mjs",
+          "workers/notifications/src/provider.mjs",
+          "workers/notifications/src/summary.mjs",
+          "workers/notifications/src/privacy.mjs",
+        ]
+      : [
+          "workers/phone/src/security.mjs",
+          "workers/security/read-bounded-body.mjs",
+          "workers/security/outbound-consent.mjs",
+          "workers/notifications/src/provider.mjs",
+        ];
+  for (const path of updated) expected.set(path, read(path));
   entry = write("phone.mjs", candidate);
   vars = {
     ...vars,
     OUTBOUND_LEGACY_SERVICE_API: phase === "bridge" ? "true" : "false",
-    OUTBOUND_LEGACY_STATUS_API: phase === "locked" ? "false" : "true",
+    OUTBOUND_LEGACY_STATUS_API:
+      phase === "locked" || phase === "audit" ? "false" : "true",
   };
   // Even compatibility callbacks that are still draining must not log URLs.
   observability = {
@@ -127,18 +150,32 @@ if (kind === "phone") {
   assert.equal(config.name, "personal-phone-assistant-voice");
   const bridge = "workers/voice/src/bridge.mjs";
   assert(baseline.has(bridge), "Voice bridge missing from active sources");
-  expected.set(bridge, patchVoicePhoneStatus(baseline.get(bridge)));
+  expected.set(
+    bridge,
+    phase === "audit"
+      ? patchVoiceAuditBridge(baseline.get(bridge))
+      : patchVoicePhoneStatus(baseline.get(bridge)),
+  );
   const voiceIndex = "workers/voice/src/index.mjs";
   const boundedBody = "workers/security/read-bounded-body.mjs";
   assert(baseline.has(voiceIndex), "Voice entry missing");
   expected.set(
     voiceIndex,
-    patchVoiceIngress(
-      baseline.get(voiceIndex),
-      "../../security/read-bounded-body.mjs",
-    ),
+    phase === "audit"
+      ? patchVoiceAuditIndex(baseline.get(voiceIndex))
+      : patchVoiceIngress(
+          baseline.get(voiceIndex),
+          "../../security/read-bounded-body.mjs",
+        ),
   );
   expected.set(boundedBody, read(boundedBody));
+  if (phase === "audit") {
+    for (const path of [
+      "workers/voice/src/spoken-boundaries.mjs",
+      "workers/voice/src/spelling.mjs",
+    ])
+      if (!baseline.has(path)) expected.set(path, read(path));
+  }
   for (const [path, source] of expected) {
     assert(
       path === boundedBody ||
@@ -150,17 +187,24 @@ if (kind === "phone") {
   }
   entry = resolve(result, "source/workers/voice/src/index.mjs");
   assert(
-    !services?.some((binding) => binding.binding === "PHONE_STATUS"),
-    "Voice status binding already configured",
+    !!services?.some(
+      (binding) =>
+        binding.binding === "PHONE_STATUS" &&
+        binding.service === "personal-phone-assistant" &&
+        binding.entrypoint === "PhoneVoice",
+    ) ===
+      (phase === "audit"),
+    "Unexpected Voice status binding",
   );
-  services = [
-    ...(services ?? []),
-    {
-      binding: "PHONE_STATUS",
-      service: "personal-phone-assistant",
-      entrypoint: "PhoneVoice",
-    },
-  ];
+  if (phase !== "audit")
+    services = [
+      ...(services ?? []),
+      {
+        binding: "PHONE_STATUS",
+        service: "personal-phone-assistant",
+        entrypoint: "PhoneVoice",
+      },
+    ];
 }
 const candidateConfig = write(
   "wrangler.json",
@@ -209,7 +253,7 @@ for (const [path, source] of expected)
   );
 const proof = {
   worker: config.name,
-  phase: kind === "phone" ? phase : "private callbacks",
+  phase: kind === "phone" || phase === "audit" ? phase : "private callbacks",
   sources_verified: bundled.size,
   changed_sources: [...expected]
     .filter(([path, source]) => baseline.get(path) !== source)

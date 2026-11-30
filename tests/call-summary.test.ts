@@ -97,7 +97,7 @@ describe("Call Summary v2", () => {
     const s = await buildSummary(row, [], {});
     expect(s.task_outcome).toBe("unresolved");
     expect(s.technical_outcome).toBe("completed");
-    expect(renderSummary(s).html).toContain("Full transcript unavailable");
+    expect(renderSummary(s).html).toContain("Non risolta");
   });
   it("extracts partial result, deduplicates facts and translates Japanese chronologically", async () => {
     const s = await buildSummary(row, [...messages].reverse(), {
@@ -109,11 +109,10 @@ describe("Call Summary v2", () => {
     expect(s.transcript.turns[0].english).toBe(translations.turns[0].english);
     const e = renderSummary(s);
     expect(e.html).not.toContain(messages[0].text);
-    expect(e.html).toContain("English Translation");
-    expect(e.text).toContain(
-      "AI Assistant — Generated text; transmission not verified:",
-    );
-    expect(e.subject).toContain("Nessuna data");
+    expect(e.html).not.toContain("English Translation");
+    expect(e.text).not.toContain(translations.turns[0].english);
+    expect(e.text).toContain("Nessuna data");
+    expect(e.subject).toBe("Chiamata in uscita");
   });
   it("allows actual successful answers with remote evidence", async () => {
     const s = await buildSummary(row, messages, {
@@ -195,7 +194,9 @@ describe("Call Summary v2", () => {
   it("shows partial excerpts honestly", async () => {
     const s = await buildSummary(row, messages, { infer, complete: false });
     expect(s.transcript.availability).toBe("partial");
-    expect(renderSummary(s).html).toContain("Available conversation excerpts");
+    expect(renderSummary(s).html).not.toContain(
+      "Available conversation excerpts",
+    );
   });
   it("normalizes SQLite UTC to JST, including day rollover", () => {
     expect(utc("2026-10-25 08:26:48")).toBe("2026-10-25T08:26:48.000Z");
@@ -212,7 +213,7 @@ describe("Call Summary v2", () => {
     const preparedAt = "2026-11-30T04:21:15Z";
     const p = renderSummary(summary, { preparedAt });
     expect(p.subject).toBe(
-      `Riepilogo recuperato — 24/11/2026 — Chiamata in uscita — ${summary.title_it}`,
+      "Riepilogo recuperato — 24/11/2026 — Chiamata in uscita",
     );
     for (const body of [p.html.replace(/<[^>]+>/g, " "), p.text]) {
       expect(body).toMatch(/Chiamata del[^\n]*24\/11\/2026[^\n]*01:00 JST/);
@@ -231,7 +232,7 @@ describe("Call Summary v2", () => {
       [],
       {},
     );
-    const ordinary = `Chiamata in uscita — ${summary.title_it}`;
+    const ordinary = "Chiamata in uscita";
     expect(
       renderSummary(summary, { preparedAt: "2026-11-24T15:59:59.999Z" })
         .subject,
@@ -262,6 +263,28 @@ describe("Call Summary v2", () => {
     expect(e.html).not.toContain("SECRET TASK");
     expect(e.html).not.toContain("Prossima azione");
     expect(e.html).not.toContain("<link");
+  });
+  it("keeps outcome details while excluding contact data, credentials, and legacy excerpts", async () => {
+    const summary = await buildSummary(row, messages, {
+      infer,
+      complete: true,
+    });
+    const prepared = renderSummary({
+      ...summary,
+      counterpart: "Private Fixture Name",
+      summary_it:
+        "La fascia 14:00–15:00 costa 900 yen. Scrivere a owner@example.test o chiamare ＋８１ ８０ ００００ ０００１. Il codice OTP è 348671. Estratto della risposta originale dell’interlocutore: «Testo privato».",
+      next_action: "Verificare l’orario da https://example.test/private-link.",
+    });
+    for (const output of [prepared.html, prepared.text]) {
+      expect(output).toContain("La fascia 14:00–15:00 costa 900 yen.");
+      expect(output).toContain("Verificare l’orario");
+    }
+    for (const output of [prepared.subject, prepared.text, prepared.html]) {
+      expect(output).not.toMatch(
+        /Private Fixture Name|owner@example\.test|０００１|0000 0001|348671|Testo privato|private-link/,
+      );
+    }
   });
   it("paginates without claiming incomplete data is complete", async () => {
     let count = 0;
@@ -604,7 +627,8 @@ describe("Worker notification transaction", () => {
         "skipped",
       ]);
       expect(s.delivered).toHaveLength(1);
-      expect(s.delivered[0].summary).toBe("Clean report");
+      expect(s.delivered[0].text).toBe("Clean report");
+      expect(s.delivered[0].summary).toBeUndefined();
       expect(JSON.stringify(s.delivered[0])).not.toContain("PRIVATE TASK");
     } finally {
       s.sqlite.close();
@@ -759,8 +783,9 @@ describe("L'ARTE false-confirmation regression", () => {
     expect(s.transcript.turns[1].delivery).toBe("not_transmitted");
     const email = renderSummary(s);
     expect(email.subject).not.toContain("confermato");
-    expect(email.text).toContain("Generated text; not transmitted");
-    expect(email.html).toContain("Generated text; not transmitted");
+    expect(email.text).toContain("Richiesta non trasmessa");
+    expect(email.text).not.toContain("Available source text.");
+    expect(email.html).not.toContain("Available source text.");
   });
   it("uses recipient answers after separate carrier speech while labeling unplayed model turns", async () => {
     const s = await buildSummary(row, messages, {

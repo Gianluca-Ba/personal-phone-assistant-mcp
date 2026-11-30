@@ -245,7 +245,9 @@ it("shows at most 20 private summaries in call-time order and escapes their text
   const body = await response.text();
   expect(body.match(/<li><details/g)).toHaveLength(20);
   expect(body).toContain("&lt;script&gt;hostile()&lt;/script&gt;");
-  expect(body).toContain("&lt;img src=x onerror=alert(1)&gt;");
+  expect(body).not.toContain("onerror=alert(1)");
+  expect(body).toContain("•••• 0001");
+  expect(body).not.toContain("+81000000001");
   expect(body).not.toContain("<script>");
   expect(body).toContain("Riepilogo non disponibile.");
   expect(body).toContain("Riepilogo storico");
@@ -261,6 +263,40 @@ it("shows at most 20 private summaries in call-time order and escapes their text
     body.indexOf("Riepilogo in verifica"),
   );
   expect((await post(path, {}, cookie)).status).toBe(405);
+});
+
+it("revokes only the selected browser session and supports logout on the current browser", async () => {
+  const phone = session(await signIn(password));
+  const desktop = session(await signIn(password));
+  const phoneId = phone.split(".")[2];
+  const desktopId = desktop.split(".")[2];
+  const path = "/owner/sessioni";
+  expect((await get(path)).headers.get("Location")).toContain("/owner/accesso");
+  const list = await (await get(path, { Cookie: desktop })).text();
+  expect(list).toContain(`value="${phoneId}"`);
+  expect(list).toContain("Questa sessione");
+  expect(list).not.toContain(phone);
+  expect(
+    (
+      await post(
+        path,
+        { sessionId: phoneId },
+        desktop,
+        "https://elsewhere.example.test",
+      )
+    ).status,
+  ).toBe(403);
+  expect((await get("/owner/status", { Cookie: phone })).status).toBe(200);
+  const revoked = await post(path, { sessionId: phoneId }, desktop);
+  expect(revoked.headers.get("Location")).toBe(path + "?revocata=1");
+  expect((await get("/owner/status", { Cookie: phone })).status).toBe(401);
+  expect((await get("/owner/status", { Cookie: desktop })).status).toBe(200);
+  expect(await (await get(path, { Cookie: desktop })).text()).not.toContain(
+    phoneId,
+  );
+  const loggedOut = await post(path, { sessionId: desktopId }, desktop);
+  expect(loggedOut.headers.get("Set-Cookie")).toContain("Max-Age=0");
+  expect((await get("/owner/status", { Cookie: desktop })).status).toBe(401);
 });
 
 it("requires a session and same-origin owner gesture for device enrollment and directs test delivery only to a known device", async () => {

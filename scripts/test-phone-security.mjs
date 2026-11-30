@@ -20,6 +20,7 @@ assert(
   "Supply the private Phone candidate entry",
 );
 const source = readFileSync(input, "utf8");
+const audit = source.includes("reconcileOutbound(env)");
 assert(
   source.includes("PHONE_PRIVATE_OUTBOUND_V1"),
   "Phone security patch is missing",
@@ -31,6 +32,8 @@ const callerEntry = join(root, "caller.mjs");
 const carrierId = "offline-carrier-call";
 const date = "2026-10-24";
 const testNumber = "+12025550101";
+const voiceConnection = "456789";
+const voiceOrigin = "https://voice.invalid";
 const proofSecret = randomBytes(32).toString("base64url");
 const keys = await crypto.subtle.generateKey("Ed25519", true, [
   "sign",
@@ -45,10 +48,17 @@ writeFileSync(
   phoneEntry,
   `
 const fetch = async (url, settings) => {
-  if (new URL(url).origin !== "https://api.telnyx.com" ||
-      settings?.method !== "POST" || JSON.parse(settings.body).To !== ${JSON.stringify(testNumber)})
+  const target = new URL(url);
+  const payload = JSON.parse(settings.body);
+  if (target.origin !== "https://api.telnyx.com" || settings?.method !== "POST" ||
+      (payload.To ?? payload.to) !== ${JSON.stringify(testNumber)})
     throw new Error("External access disabled");
-  const callback = new URL(JSON.parse(settings.body).StatusCallback);
+  if (${audit}) {
+    if (target.pathname !== "/v2/calls" || payload.connection_id !== ${JSON.stringify(voiceConnection)})
+      throw new Error("Guarded Voice transport required");
+    return Response.json({ data: { call_control_id: ${JSON.stringify(carrierId)} } });
+  }
+  const callback = new URL(payload.StatusCallback);
   if (!/^\\/webhooks\\/outbound-status\\/[a-f0-9-]{36}$/.test(callback.pathname))
     throw new Error("Outbound callback must be token-free");
   return Response.json({ call_sid: ${JSON.stringify(carrierId)} });
@@ -62,6 +72,14 @@ writeFileSync(
 export default { async fetch(request, env) {
   const path = new URL(request.url).pathname;
   const input = await request.json();
+  if (path === "/register") return Response.json({
+    stage: "complete", endpoint: "https://api.telnyx.com/v2/calls",
+    payload: {
+      connection_id: ${JSON.stringify(voiceConnection)}, command_id: input.request_id,
+      to: input.destination, from: input.from, time_limit_secs: 300,
+      stream_url: "wss://voice.invalid/stream",
+    },
+  });
   const result = path === "/create" ? await env.OUTBOUND.createOutbound(input)
     : path === "/approve" ? await env.OUTBOUND.approveOutbound(input)
     : await env.STATUS.updateOutboundStatus(input);
@@ -95,7 +113,18 @@ const harness = createTestHarness({
           TELNYX_OUTBOUND_FROM: testNumber,
           TELNYX_ASSISTANT_ID: "offline",
           TELNYX_PUBLIC_KEY: telnyxPublicKey,
+          ...(audit
+            ? {
+                OUTBOUND_VOICE_MODE: "guarded_jp",
+                OUTBOUND_VOICE_APP_ID: voiceConnection,
+                OUTBOUND_VOICE_ORIGIN: voiceOrigin,
+                VOICE_CONTROL_API_SECRET: "offline-fixture",
+              }
+            : {}),
         },
+        services: audit
+          ? [{ binding: "VOICE_CONTROL", service: callerName }]
+          : [],
       },
     },
     {
@@ -125,7 +154,7 @@ try {
   );
   const fixture = {
     destination_number: testNumber,
-    language: "en",
+    language: audit ? "ja" : "en",
     instructions: "Offline approval contract fixture.",
   };
   const call = (path, body) =>
@@ -136,18 +165,18 @@ try {
     });
   const row = (id) =>
     db.prepare("SELECT * FROM outbound_requests WHERE id = ?").bind(id).first();
-  const create = async () => {
-    const response = await call("/create", fixture);
+  const create = async (details = fixture) => {
+    const response = await call("/create", details);
     assert.equal(response.status, 201);
     return (await response.json()).id;
   };
-  const snapshot = (id) => {
+  const snapshot = (id, details = fixture) => {
     const now = Date.now();
     const canonical = {
       id,
-      destination: fixture.destination_number,
-      language: fixture.language,
-      instructions: fixture.instructions,
+      destination: details.destination_number,
+      language: details.language,
+      instructions: details.instructions,
       owner: "owner",
       clientId: "https://private-client.invalid",
       created_at: now,
@@ -177,7 +206,7 @@ try {
   const timestamp = String(Math.floor(Date.now() / 1000));
   const raw = new URLSearchParams({
     CallSid: carrierId,
-    CallStatus: "answered",
+    CallStatus: audit ? "in-progress" : "answered",
   }).toString();
   const signature = Buffer.from(
     await crypto.subtle.sign(
@@ -225,7 +254,18 @@ try {
     410,
   );
   assert.equal((await row(past)).status, "pending_approval");
-  await create();
+  if (audit) {
+    const legacy = { ...fixture, language: "en" };
+    const id = await create(legacy);
+    const blocked = snapshot(id, legacy);
+    const proof = await issueOutboundOwnerProof(proofSecret, blocked);
+    const response = await call("/approve", { ...blocked, proof });
+    assert.equal(response.status, 422);
+    assert.equal((await response.json()).code, "OUTBOUND_LANGUAGE_UNAVAILABLE");
+    assert.equal((await row(id)).status, "pending_approval");
+  } else {
+    await create();
+  }
   await create();
   await create();
   assert.equal((await call("/create", fixture)).status, 429);

@@ -64,12 +64,15 @@ function renderDevices({ devices, limit }, removed, production, pushEnabled) {
   return devicePage(
     outcome +
       (rows.length
-        ? `<p>${rows.length} di ${Number(limit)} dispositivi collegati. Rimuovendo un dispositivo interrompi gli avvisi su quel dispositivo.</p><ul>${rows.join("")}</ul>`
+        ? `<p>${rows.length} di ${Number(limit)} dispositivi collegati. La rimozione interrompe gli avvisi su quel dispositivo.</p><ul>${rows.join("")}</ul>`
         : pushEnabled
           ? '<p>Nessun dispositivo collegato. Apri <a href="/owner/notifiche">Notifiche e test</a> dal dispositivo che vuoi collegare.</p>'
           : production
             ? "<p>Nessun dispositivo collegato. Gli avvisi push sono in attesa del collaudo.</p>"
-            : "<p>Nessun dispositivo collegato. Attiva gli avvisi dalla home sul dispositivo che vuoi collegare.</p>"),
+            : "<p>Nessun dispositivo collegato. Attiva gli avvisi dalla home sul dispositivo che vuoi collegare.</p>") +
+      (production
+        ? '<p>Per revocare l’accesso a un browser apri <a href="/owner/sessioni">Sessioni del pannello</a>.</p>'
+        : ""),
   );
 }
 

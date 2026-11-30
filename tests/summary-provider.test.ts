@@ -146,11 +146,46 @@ describe("notification boundaries", () => {
     expect(JSON.parse(String(requests[0].init?.body)).token).toBe(
       env.NOTIFICATION_SECRET,
     );
+    expect(JSON.parse(String(requests[0].init?.body)).summary).not.toBe(
+      "A report",
+    );
     expect(requests[1].init).toMatchObject({ redirect: "manual" });
     expect(requests[1].init?.body).toBeUndefined();
     expect(requests[1].init?.headers).toBeUndefined();
     expect(requests[1].init?.signal).toBe(requests[0].init?.signal);
     expect(() => validateAcknowledgement(ack, callId)).not.toThrow();
+  });
+
+  it("serializes only the v2 notification contract to the email service", async () => {
+    const body = {
+      version: 2,
+      call_id: callId,
+      idempotency_key: `call-summary-v2:${callId}`,
+      subject: "Chiamata in uscita",
+      text: "Esito del compito.",
+      html: "<!doctype html><p>Esito del compito.</p>",
+    };
+    await sendSummaryEmail(
+      env,
+      {
+        ...body,
+        transcript: "raw words",
+        summary: "old summary",
+        to: "unapproved@example.test",
+      },
+      async (_url: string, init?: RequestInit) => {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          ...body,
+          token: env.NOTIFICATION_SECRET,
+        });
+        return Response.json({
+          ok: true,
+          version: 2,
+          call_id: callId,
+          sent: true,
+        });
+      },
+    );
   });
 
   it.each([
@@ -191,7 +226,7 @@ describe("notification boundaries", () => {
 });
 
 describe("shared notification and dashboard summary", () => {
-  it("limits inference requests before falling back to original turns", async () => {
+  it("does not translate or mail original turns following an inference failure", async () => {
     const { db, env, claimed } = notificationDb();
     let inferences = 0;
     try {
@@ -214,8 +249,8 @@ describe("shared notification and dashboard summary", () => {
           throw new Error("Offline inference");
         },
       });
-      expect(inferences).toBe(96);
-      expect(prepared.text).toContain("A retained message.");
+      expect(inferences).toBe(2);
+      expect(prepared.text).not.toContain("A retained message.");
     } finally {
       db.close();
     }
@@ -256,11 +291,11 @@ describe("shared notification and dashboard summary", () => {
         );
         const { summary_it, outcome, action_required } = saved();
         const [title, narrative] = String(summary_it).split("\n\n");
-        expect(prepared.subject).toContain(title);
+        expect(prepared.text).toContain(title);
         expect(prepared.text).toContain(narrative);
         expect(prepared.text).not.toContain(legacy);
         expect(prepared.text).not.toContain(otherData);
-        expect(prepared.text).toContain("Oggi il reparto è chiuso.");
+        expect(prepared.text).not.toContain("Oggi il reparto è chiuso.");
         expect(outcome).toBe("unresolved");
         expect(action_required).toBeNull();
         expect(

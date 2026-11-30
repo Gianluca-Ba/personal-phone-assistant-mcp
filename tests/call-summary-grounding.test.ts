@@ -296,8 +296,8 @@ describe("Evidence-reviewed call summaries", () => {
     for (const value of Object.values(renderSummary(result)).filter(
       (value) => typeof value === "string" && value.length > 100,
     )) {
-      expect(value).toContain("Original text; translation unavailable");
-      expect(value).toContain(reply.text);
+      expect(value).not.toContain("Original text; translation unavailable");
+      expect(value).not.toContain(reply.text);
       expect(value).not.toContain("1,900");
     }
   });

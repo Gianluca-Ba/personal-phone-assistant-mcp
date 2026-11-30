@@ -1,3 +1,5 @@
+import { minimizeCallReport } from "../../notifications/src/privacy.mjs";
+
 const pagePath = "/owner/riepiloghi";
 const dateFormat = new Intl.DateTimeFormat("it-IT", {
   dateStyle: "medium",
@@ -32,7 +34,9 @@ async function newestConversations(env) {
     .prepare(
       `
       WITH latest AS (
-        SELECT c.id, c.direction, c.caller_name, c.caller_number, c.destination_number,
+        SELECT c.id, c.direction,
+          substr(CASE c.direction WHEN 'inbound' THEN c.caller_number
+            WHEN 'outbound' THEN c.destination_number END, -4) AS number_tail,
           COALESCE(
             unixepoch(c.started_at),
             (SELECT COALESCE(unixepoch(o.answered_at), unixepoch(o.started_at))
@@ -62,12 +66,9 @@ function conversation(row, open) {
       : row.direction === "outbound"
         ? "In uscita"
         : "Chiamata";
-  const person =
-    row.direction === "inbound"
-      ? row.caller_name?.trim() || row.caller_number?.trim()
-      : row.direction === "outbound"
-        ? row.destination_number?.trim()
-        : null;
+  const person = /^[0-9]{4}$/.test(row.number_tail ?? "")
+    ? `•••• ${row.number_tail}`
+    : null;
   const time = Number.isFinite(row.call_time)
     ? new Date(row.call_time * 1000)
     : null;
@@ -80,7 +81,9 @@ function conversation(row, open) {
     !result && ["pending", "sending"].includes(row.notification_status);
   const review = row.notification_status === "review";
   const content =
-    awaiting || (review && !result) ? null : row.summary_it?.trim();
+    awaiting || (review && !result)
+      ? null
+      : minimizeCallReport(row.summary_it, 3000);
   const label = [
     result ||
       (awaiting ? "Riepilogo in verifica" : content ? "Riepilogo storico" : ""),
@@ -88,7 +91,7 @@ function conversation(row, open) {
   ]
     .filter(Boolean)
     .join(" · ");
-  const action = result && row.action_required?.trim();
+  const action = result && minimizeCallReport(row.action_required, 240);
   const emptyText = review
     ? "Il riepilogo richiede una verifica manuale."
     : awaiting

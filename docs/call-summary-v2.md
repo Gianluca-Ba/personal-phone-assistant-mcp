@@ -4,7 +4,7 @@ The notification pipeline reads the linked conversation, extracts and checks the
 
 ## Components and boundaries
 
-- `workers/notifications/src/summary.mjs`: explicit Zod schemas, Italian extraction, evidence references, English translation of original spoken turns, source alignment, normalization, rendering and plain-text alternative.
+- `workers/notifications/src/summary.mjs`: explicit Zod schemas, Italian extraction, evidence references, source alignment, normalization, and short HTML and plain-text emails.
 - `workers/notifications/src/provider.mjs`: paginated, read-only Telnyx conversation lookup; Telnyx-hosted inference; validates delivery acknowledgements.
 - `scripts/patch-phone-summary.mjs`: guarded patch of the existing phone Worker's notification sender/query and its notification scheduling. Does not change call control, signatures, outbound approval, voice, DTMF, inbound routing or Telnyx configuration.
 - `apps-script/summary-v2.gs`: v2 email delivery appended to the existing Google Apps Script project, using its existing recipient and `WEBHOOK_SECRET` authentication. The request cannot override the recipient.
@@ -17,11 +17,11 @@ The pipeline uses the existing D1 columns. It saves the title and report body in
 
 The schemas distinguish the technical call status from `successful`, `partially_successful`, `unresolved`, and `failed` task outcomes. A carrier `completed` result is never sufficient evidence of task success. Extraction uses the recorded conversation and, for outbound, the owner's task snapshot as context; that context is not evidence that a fact occurred or that the remote business identified itself.
 
-Claims carry exact quotes and source IDs. A second inference pass checks each claim against its quoted context and the request. The published text is assembled from accepted statements. Recorded menus, greetings, caller proposals and assistant-generated turns alone cannot establish task success. On inbound calls a caller's request stays a request until there is evidence of its resolution. Inconclusive evidence produces an unresolved report, with an original excerpt when useful. A concrete, agreed next action is optional.
+Claims carry exact quotes and source IDs. A second inference pass checks each claim against its quoted context and the request. The published text is assembled from accepted statements. Recorded menus, greetings, caller proposals and assistant-generated turns alone cannot establish task success. On inbound calls a caller's request stays a request until there is evidence of its resolution. Inconclusive evidence produces an unresolved report. A concrete, agreed next action is optional.
 
-Translation is per source turn, with source IDs and original text attached by the backend. Results are reassembled in chronological order. Standard Japanese numbered-menu options are translated independently and rebound to their original digits in code. Supported system events are mapped explicitly. A turn that fails translation validation is marked and shown in its original language, so the report can still be delivered. Retrieved pages are bounded, and uncertain completeness is marked partial. Missing original turns produce `Full transcript unavailable`.
+The notification pipeline reads a bounded transcript only to check the outcome. The email includes a brief report and any agreed next action. It omits spoken turns, translations, original-excerpt fallbacks and the caller name in the heading. The private history lists only the last four digits of the number and applies the same filter to displayed report text. The filter covers common contact and credential formats. Free text can still contain sensitive context. Previously sent messages and saved historical rows remain intact.
 
-SQLite timestamps without a zone are interpreted as UTC. Email dates use `Asia/Tokyo`, with an authoritative `started_at` preferred and the first available conversation timestamp used when it is missing. Invalid dates and unknown durations are disclosed rather than guessed. Dynamic subjects contain the identified party and actual outcome; they do not reuse the old UTC-based date subject.
+SQLite timestamps without a zone are interpreted as UTC. Email dates use `Asia/Tokyo`, with an authoritative `started_at` preferred and the first available conversation timestamp used when it is missing. Invalid dates and unknown durations are shown as unavailable. The subject identifies the direction of the call and labels recovered reports.
 
 At each email attempt, the Worker dates the preparation separately from the call. A known call time at least 24 hours earlier adds `Riepilogo recuperato — DD/MM/YYYY` to the subject, using the call date in Tokyo. For outbound calls, the outbound request's start or answer time is preferred over the conversation import time. The HTML and plain text show both times. The call ID and email deduplication key remain stable across retries and subject changes.
 
@@ -31,7 +31,7 @@ Evidence and structural validation **do not prove semantic truth**. ASR errors, 
 
 ## Delivery, retries and uncertain outcomes
 
-With `CALL_SUMMARY_FORMAT=v2`, the signed insight webhook saves the existing pending notification but does not run the long translation inside the 30-second post-response lifetime. The existing `*/10 * * * *` scheduled trigger processes one pending report per run. Scheduled execution has a longer lifetime; processing has an eight-minute deadline and the notification lease is ten minutes. This introduces up to ten minutes of normal notification delay, plus backlog/retries. Existing queue insertion and call correlation are unchanged.
+With `CALL_SUMMARY_FORMAT=v2`, the signed insight webhook saves the existing pending notification. The existing `*/10 * * * *` scheduled trigger processes one pending report per run, with an eight-minute processing deadline and a ten-minute notification lease. This introduces up to ten minutes of normal notification delay, plus the time for backlog and retries. Existing queue insertion and call correlation are unchanged.
 
 D1's atomic claim prevents competing executions of the same summary row. Google Apps Script uses the **same SHA-256 call-ID deduplication key as v1**, so separate summary rows or redelivered events for one call do not resend mail, while distinct calls remain independent. V2 acknowledgements must include version 2 and the matching call ID; an old HTML sender cannot masquerade as v2. A failed v2 delivery never silently falls back to the legacy email.
 

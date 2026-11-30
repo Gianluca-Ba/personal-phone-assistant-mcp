@@ -212,6 +212,7 @@ export default {
 };
 export class VoiceSession {
   async alarm() {
+    if (await this.bridge.handleTerminalAlarm()) return;
     this.bridge.ended = true;
     this.bridge.cleanup();
     await this.state.storage.deleteAll();

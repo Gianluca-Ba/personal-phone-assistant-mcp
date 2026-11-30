@@ -145,6 +145,13 @@ export class PhoneOutbound extends WorkerEntrypoint<MockEnv> {
   }) {
     if (!proof || !/^[A-Za-z0-9_-]{43}$/.test(proof.signature))
       return { status: 403, body: null };
+    const row = await this.env.DB.prepare(
+      "SELECT instructions FROM outbound_requests WHERE id=?",
+    )
+      .bind(id)
+      .first<{ instructions: string }>();
+    if (row?.instructions.includes("MOCK_REJECT_GUARDED_LANGUAGE"))
+      return { status: 422, body: { code: "OUTBOUND_LANGUAGE_UNAVAILABLE" } };
     const response = await mockPhone.fetch(
       new Request("https://test.invalid/outbound/requests/" + id + "/approve", {
         method: "POST",

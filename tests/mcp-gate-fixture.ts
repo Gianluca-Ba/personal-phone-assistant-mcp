@@ -26,4 +26,16 @@ export class OutboundGate extends ProductionGate {
       expires_at: Date.now() - 1,
     });
   }
+  async runRetentionAlarmForTest() {
+    await this.alarm();
+  }
+  async testRetentionKeys() {
+    const data = await this.ctx.storage.list<Record<string, unknown>>();
+    return Object.fromEntries(
+      [...data].map(([key, record]) => [key, Object.keys(record)]),
+    );
+  }
+  async seedLegacyCreationForTest(fingerprint: string, result: Snapshot) {
+    await this.ctx.storage.put("creation", { fingerprint, result });
+  }
 }

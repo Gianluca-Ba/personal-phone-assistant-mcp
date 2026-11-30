@@ -64,9 +64,11 @@ const patched = upgradePhoneSummary(
   baseline,
   resolve("workers/notifications/src/provider.mjs"),
 ).source;
+const privacyModule = "workers/notifications/src/privacy.mjs";
 const allowed = new Set([
   "workers/notifications/src/provider.mjs",
   "workers/notifications/src/summary.mjs",
+  privacyModule,
   // Phone uses these helpers only for interpreting content in the summary.
   "scripts/jp-backchannel.mjs",
   "scripts/jp-recipient-evidence.mjs",
@@ -115,11 +117,13 @@ assert(
   "Expected exactly one Worker source map",
 );
 const candidateSources = sources(JSON.parse(await maps[0][1].text()));
+const addsPrivacyModule = !activeSources.has(privacyModule);
 assert(
-  candidateSources.size === activeSources.size,
+  candidateSources.size === activeSources.size + Number(addsPrivacyModule),
   "Worker source count changed",
 );
-const changed = [];
+const changed = addsPrivacyModule ? [privacyModule] : [];
+assert.equal(candidateSources.get(privacyModule), read(privacyModule));
 for (const [path, active] of activeSources) {
   const candidate = candidateSources.get(path);
   const expected =
@@ -135,7 +139,7 @@ assert(
 const proof = {
   verified: true,
   changed_sources: changed,
-  total_sources: activeSources.size,
+  total_sources: candidateSources.size,
   active_entry_sha256: digest(baseline),
   entry_sha256: digest(patched),
   bundle_sha256: digest(bytes),

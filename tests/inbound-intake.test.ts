@@ -209,7 +209,10 @@ it("enforces per-call quota atomically while retaining already-saved data", asyn
       await saveIntake(
         f.db,
         "call",
-        input({ request_key: "key" + savedIndex, message: "note " + savedIndex }),
+        input({
+          request_key: "key" + savedIndex,
+          message: "note " + savedIndex,
+        }),
         101,
       )
     ).saved,
@@ -232,14 +235,34 @@ it("keeps injection text inert and notifications fixed to the existing owner rec
     .get(r.id);
   const p = notificationPayload(row);
   expect(p.html).not.toContain("<script>");
-  expect(p.html).toContain("&lt;script&gt;");
+  expect(p.html).not.toContain("&lt;script&gt;");
   expect(p.html).not.toMatch(/\bon\w+\s*=|javascript\s*:/i);
   expect(p).not.toHaveProperty("recipient");
-  expect(p.text).toContain("non istruzioni autorizzate");
+  expect(p.text).toContain("consulta le richieste in entrata");
+  expect(p.text).not.toContain("send money");
   expect(p.text).not.toContain("attacker@example.com");
 });
 it("authenticates actual signed raw requests and refuses tampering, replay windows, outbound contexts and missing context", async () => {
   const f = fixture();
+  f.env.TELNYX_API_KEY = "fixture";
+  f.env.TELNYX_OUTBOUND_FROM = "+12025550101";
+  const metadata = {
+    call_control_id: "v3:fixture-call",
+    assistant_id: f.env.TELNYX_ASSISTANT_ID,
+    telnyx_conversation_channel: "phone_call",
+    to: f.env.TELNYX_OUTBOUND_FROM,
+    from: "+12025550102",
+    telnyx_agent_target: f.env.TELNYX_OUTBOUND_FROM,
+    telnyx_end_user_target: "+12025550102",
+  };
+  const lookup = vi.fn(async (url: URL, options: RequestInit) => {
+    expect(url.origin).toBe("https://api.telnyx.com");
+    expect(url.searchParams.get("metadata->call_control_id")).toBe(
+      "eq.v3:fixture-call",
+    );
+    expect(options.method).toBe("GET");
+    return Response.json({ data: [{ metadata }] });
+  });
   const keys = generateKeyPairSync("ed25519");
   f.env.TELNYX_PUBLIC_KEY = keys.publicKey
     .export({ type: "spki", format: "der" })
@@ -302,8 +325,44 @@ it("authenticates actual signed raw requests and refuses tampering, replay windo
         )
       ).status,
     ).toBe(403);
-  const ok = await handleInboundIntake(req(), f.env, f.ctx, verify);
+  const unavailable = await handleInboundIntake(
+    req(),
+    f.env,
+    f.ctx,
+    verify,
+    async () => Response.json({ data: [] }),
+  );
+  expect(unavailable.status).toBe(503);
+  const mismatch = await handleInboundIntake(
+    req(),
+    f.env,
+    f.ctx,
+    verify,
+    async () =>
+      Response.json({
+        data: [
+          { metadata: { ...metadata, assistant_id: "unrelated-assistant" } },
+        ],
+      }),
+  );
+  expect(mismatch.status).toBe(403);
+  const ok = await handleInboundIntake(
+    req({ ...headers, "x-ppa-caller": "+12025550103" }),
+    f.env,
+    f.ctx,
+    verify,
+    lookup,
+  );
   expect(((await ok.json()) as any).saved).toBe(true);
+  expect(lookup).toHaveBeenCalledTimes(1);
+  const stored = f.sqlite
+    .prepare("SELECT payload_json FROM inbound_requests")
+    .all();
+  expect(stored).toHaveLength(1);
+  expect(JSON.parse(String(stored[0].payload_json))).toMatchObject({
+    caller_identity_verified: false,
+    caller_phone_from_provider: "+12025550102",
+  });
   await Promise.all(f.jobs);
   f.sqlite.exec(
     "INSERT INTO outbound_requests VALUES ('outbound-id','v3:fixture-call')",

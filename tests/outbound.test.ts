@@ -75,6 +75,7 @@ const harness = createTestHarness({
         vars: {
           ...vars,
           OUTBOUND_CONFIRMATION_POLICY: "owner-portal-v1",
+          OUTBOUND_REQUIRE_GUARDED_JP: "true",
           OUTBOUND_API_SECRET: "",
           OUTBOUND_APPROVAL_SECRET: "",
         },
@@ -248,62 +249,87 @@ beforeAll(async () => {
 }, 60000);
 afterAll(() => harness.close());
 
-it("requires an authenticated owner confirmation before the private Phone dispatch", async () => {
-  const details = {
-    ...input(),
-    instructions: "Confermare la disponibilità <prima di riservare>",
-  };
-  const snapshot: Snapshot = await stub(
-    `create:${actor.userId}:${actor.clientId}:${details.request_key}`,
-    "secure",
-  ).create(details, actor);
-  const control = stub(`approval:${snapshot.id}`, "secure");
-  const previousCount = (await stats()).approve ?? 0;
-  await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
-    "OWNER_CONFIRMATION_REQUIRED",
-  );
-  expect((await stats()).approve ?? 0).toBe(previousCount);
+it.each([false, true])(
+  "requires owner confirmation before dispatch and handles a deterministic Phone refusal (%s)",
+  async (phoneRefuses) => {
+    const details = {
+      ...input(),
+      instructions:
+        "Confermare la disponibilità <prima di riservare>" +
+        (phoneRefuses ? " MOCK_REJECT_GUARDED_LANGUAGE" : ""),
+    };
+    const snapshot: Snapshot = await stub(
+      `create:${actor.userId}:${actor.clientId}:${details.request_key}`,
+      "secure",
+    ).create(details, actor);
+    const control = stub(`approval:${snapshot.id}`, "secure");
+    const previousCount = (await stats()).approve ?? 0;
+    await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
+      "OWNER_CONFIRMATION_REQUIRED",
+    );
+    expect((await stats()).approve ?? 0).toBe(previousCount);
 
-  const panel = harness.getWorker("secure-owner");
-  const path = "/owner/approvazioni/" + snapshot.id;
-  const unauthenticated = await panel.fetch(ownerOrigin + path, {
-    redirect: "manual",
-  });
-  expect(unauthenticated.status).toBe(303);
-  const login = await panel.fetch(ownerOrigin + "/owner/accesso", {
-    method: "POST",
-    redirect: "manual",
-    headers: { Origin: ownerOrigin },
-    body: new URLSearchParams({
-      username: "owner",
-      password: ownerPassword + "-minimum-length-43_____",
-      next: path,
-    }),
-  });
-  expect(login.status).toBe(303);
-  expect(login.headers.get("Location")).toBe(path);
-  const cookie = login.headers.get("Set-Cookie")!.split(";")[0];
-  const page = await panel.fetch(ownerOrigin + path, {
-    headers: { Cookie: cookie },
-  });
-  expect(page.status).toBe(200);
-  expect(await page.text()).toContain("&lt;prima di riservare&gt;");
-  const confirm = await panel.fetch(ownerOrigin + path, {
-    method: "POST",
-    headers: { Cookie: cookie, Origin: ownerOrigin },
-    body: new URLSearchParams({ digest: snapshot.request_digest }),
-  });
-  expect(confirm.status).toBe(200);
-  expect(await confirm.text()).toContain("Conferma registrata");
-  expect((await stats()).approve ?? 0).toBe(previousCount);
-  expect(await control.approve(approve(snapshot), actor)).toMatchObject({
-    id: snapshot.id,
-    state: "submitted",
-  });
-  await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
-    "ALREADY_SUBMITTED_OR_UNKNOWN",
+    const panel = harness.getWorker("secure-owner");
+    const path = "/owner/approvazioni/" + snapshot.id;
+    const unauthenticated = await panel.fetch(ownerOrigin + path, {
+      redirect: "manual",
+    });
+    expect(unauthenticated.status).toBe(303);
+    const login = await panel.fetch(ownerOrigin + "/owner/accesso", {
+      method: "POST",
+      redirect: "manual",
+      headers: { Origin: ownerOrigin },
+      body: new URLSearchParams({
+        username: "owner",
+        password: ownerPassword + "-minimum-length-43_____",
+        next: path,
+      }),
+    });
+    expect(login.status).toBe(303);
+    expect(login.headers.get("Location")).toBe(path);
+    const cookie = login.headers.get("Set-Cookie")!.split(";")[0];
+    const page = await panel.fetch(ownerOrigin + path, {
+      headers: { Cookie: cookie },
+    });
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("&lt;prima di riservare&gt;");
+    const confirm = await panel.fetch(ownerOrigin + path, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: ownerOrigin },
+      body: new URLSearchParams({ digest: snapshot.request_digest }),
+    });
+    expect(confirm.status).toBe(200);
+    expect(await confirm.text()).toContain("Conferma registrata");
+    expect((await stats()).approve ?? 0).toBe(previousCount);
+    if (phoneRefuses) {
+      await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
+        "OUTBOUND_LANGUAGE_UNAVAILABLE",
+      );
+      expect(await control.status(actor)).toMatchObject({
+        state: "not_dispatched",
+      });
+    } else {
+      expect(await control.approve(approve(snapshot), actor)).toMatchObject({
+        id: snapshot.id,
+        state: "submitted",
+      });
+    }
+    await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
+      "ALREADY_SUBMITTED_OR_UNKNOWN",
+    );
+    expect((await stats()).approve ?? 0).toBe(
+      previousCount + (phoneRefuses ? 0 : 1),
+    );
+  },
+);
+it("rejects languages outside the opted-in guarded route before reserving a request", async () => {
+  const details = { ...input(), language: "en" };
+  const before = await stats();
+  const g = stub(`create:owner:test-client:${details.request_key}`, "secure");
+  await expect(g.create(details, actor)).rejects.toThrow(
+    "OUTBOUND_LANGUAGE_UNAVAILABLE",
   );
-  expect((await stats()).approve).toBe(previousCount + 1);
+  expect(await stats()).toEqual(before);
 });
 it("duplicates reserve one creation and bind exact immutable details without URLs", async () => {
   const details = input();
@@ -319,11 +345,60 @@ it("duplicates reserve one creation and bind exact immutable details without URL
   expect(s.destination).toBe(details.destination);
   expect(s.instructions).toContain(details.goal);
   expect(s.approval_nonce).toBeTruthy();
+  expect((await g.testRetentionKeys()).creation).toEqual([
+    "fingerprint",
+    "resultId",
+  ]);
   expect(JSON.stringify(s)).not.toContain("https://");
   expect((await stats()).create - (before.create ?? 0)).toBe(1);
   await expect(
     g.create({ ...details, goal: "Changed" }, actor),
   ).rejects.toThrow("IDEMPOTENCY_CONFLICT");
+});
+it("discards expired approval details and legacy copies while preserving idempotency and client isolation", async () => {
+  const details = input();
+  const creation = stub(`create:owner:test-client:${details.request_key}`);
+  const s = await creation.create(details, actor);
+  const control = gate(s.id);
+  const before = await stats();
+  await creation.seedLegacyCreationForTest(
+    JSON.stringify({
+      input: details,
+      owner: actor.userId,
+      clientId: actor.clientId,
+    }),
+    s,
+  );
+  await control.expireTestRequest();
+  await control.runRetentionAlarmForTest();
+
+  const keys = (await control.testRetentionKeys()).snapshot;
+  expect(keys).toContain("clientId");
+  for (const field of [
+    "destination",
+    "instructions",
+    "request_digest",
+    "approval_nonce",
+  ])
+    expect(keys).not.toContain(field);
+  expect((await control.status(actor)).state).toBe("expired");
+  await expect(
+    control.status({ ...actor, clientId: "another-client" }),
+  ).rejects.toThrow("REQUEST_OWNER_MISMATCH");
+  await expect(control.approve(approve(s), actor)).rejects.toThrow(
+    "APPROVAL_EXPIRED",
+  );
+  await expect(creation.create(details, actor)).rejects.toThrow(
+    "APPROVAL_EXPIRED",
+  );
+  expect((await creation.testRetentionKeys()).creation).toEqual([
+    "fingerprint",
+    "resultId",
+  ]);
+  await expect(
+    creation.create({ ...details, goal: "Changed" }, actor),
+  ).rejects.toThrow("IDEMPOTENCY_CONFLICT");
+  expect(await stats()).toEqual(before);
 });
 it("rejects unauthorized identity, token version, scope, client, allowlist and altered details", async () => {
   await expect(create({ ...actor, userId: "attacker" })).rejects.toThrow(
@@ -421,10 +496,10 @@ it.each([
       await g.setApprovalTestTtl("30");
       expect(await g.register(details, actor)).toEqual(s);
       await g.expireTestRequest();
-      const expired = (await g.register(details, actor)) as Snapshot;
-      expect(expired.expires_at).toBeLessThan(Date.now());
-      expect(expired.approval_nonce).toBe(s.approval_nonce);
-      expect(expired.request_digest).toBe(s.request_digest);
+      await expect(g.register(details, actor)).rejects.toThrow(
+        "APPROVAL_EXPIRED",
+      );
+      expect((await g.status(actor)).expires_at).toBeLessThan(Date.now());
       const before = await stats();
       await expect(g.approve(approve(s), actor)).rejects.toThrow(
         "APPROVAL_EXPIRED",
@@ -637,7 +712,14 @@ it("steps up the same OAuth client from read to write and execute using complete
       "offline_access",
     ]),
   );
-  const read = await login(auth, "calls:read offline_access", secret);
+  const read = await login(
+    auth,
+    "calls:read offline_access",
+    secret,
+    undefined,
+    undefined,
+    { renewableClient: true },
+  );
   const before = await stats();
   const invoke = (token: string, name: string, args: unknown) =>
     real.fetch(resource, {
@@ -687,12 +769,15 @@ it("steps up the same OAuth client from read to write and execute using complete
   expect(await widenedRefresh.json()).toMatchObject({ error: "invalid_grant" });
   const write = await login(
     auth,
-    "calls:read calls:write offline_access",
+    "calls:read calls:write",
     secret,
     read.clientId,
+    undefined,
+    { allowOffline: true },
   );
   expect(write.clientId).toBe(read.clientId);
   expect(write.scope.split(" ")).toContain("calls:write");
+  expect(write.scope.split(" ")).toContain("offline_access");
   const allowed = await invoke(
     write.access_token,
     "create_outbound_request",
@@ -716,13 +801,15 @@ it("steps up the same OAuth client from read to write and execute using complete
   );
   expect(deniedApproval.status).toBe(403);
   expect(deniedApproval.headers.get("WWW-Authenticate")).toContain(
-    'scope="calls:read calls:execute"',
+    'scope="calls:read calls:execute calls:write"',
   );
   const execute = await login(
     auth,
-    "calls:read calls:execute offline_access",
+    "calls:read calls:execute calls:write",
     secret,
     read.clientId,
+    undefined,
+    { allowOffline: true },
   );
   expect(execute.scope.split(" ")).toContain("calls:execute");
   const reachedGuard = await invoke(
@@ -737,7 +824,39 @@ it("steps up the same OAuth client from read to write and execute using complete
     "submitted",
   );
   expect((await stats()).approve - (before.approve ?? 0)).toBe(1);
-  const descriptors = await real.fetch(resource, {
+  const renewed = await auth.fetch(discovery.token_endpoint, {
+    method: "POST",
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: execute.clientId,
+      refresh_token: execute.refresh_token,
+      resource,
+    }),
+  });
+  expect(renewed.status).toBe(200);
+  const renewedTokens = (await renewed.json()) as {
+    access_token: string;
+    scope: string;
+  };
+  expect(renewedTokens.scope.split(" ")).toEqual(
+    expect.arrayContaining([
+      "calls:read",
+      "calls:write",
+      "calls:execute",
+      "offline_access",
+    ]),
+  );
+  expect(
+    (
+      await invoke(
+        renewedTokens.access_token,
+        "create_outbound_request",
+        input(),
+      )
+    ).status,
+  ).toBe(200);
+  expect((await stats()).create - (before.create ?? 0)).toBe(2);
+  const descriptors = await harness.getWorker("secure-gate").fetch(resource, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${execute.access_token}`,
@@ -765,10 +884,12 @@ it("steps up the same OAuth client from read to write and execute using complete
   expect(approvalTool.inputSchema.properties).not.toHaveProperty(
     "consent_signature",
   );
-  expect(approvalTool.description).toContain("explicit owner approval in chat");
   expect(approvalTool.description).toContain(
-    "confirmation in the authenticated owner panel",
+    "explicit owner approval in a new chat message",
   );
+  expect(approvalTool.description).toContain("authorize this exact request");
+  expect(approvalTool.description).toContain("owner_confirmation_recorded");
+  expect(approvalTool.description).toContain("Japanese (ja)");
   expect(approvalTool.annotations.destructiveHint).toBe(true);
   expect(
     JSON.parse(submitted.result.content[0].text).requires_new_owner_message,
@@ -793,7 +914,14 @@ it("official SDK opens fresh PKCE consent instead of looping on a read-only refr
     "https://personal-phone-assistant-auth.barsaglini-gianluca.workers.dev";
   const resource =
     "https://personal-phone-assistant-mcp.barsaglini-gianluca.workers.dev/mcp";
-  const read = await login(auth, "calls:read offline_access", secret);
+  const read = await login(
+    auth,
+    "calls:read offline_access",
+    secret,
+    undefined,
+    undefined,
+    { renewableClient: true },
+  );
   let savedTokens: any = { ...read, issuer };
   let redirectURL: URL | undefined;
   let verifier = "";
@@ -870,6 +998,7 @@ it("official SDK opens fresh PKCE consent instead of looping on a read-only refr
   expect(consent.status).toBe(200);
   const html = await consent.text(),
     nonce = /name="nonce" value="([^"]+)"/.exec(html)![1];
+  expect(html).toContain('name="allow_offline" value="yes"');
   const approved = await auth.fetch(issuer + "/authorize", {
     method: "POST",
     redirect: "manual",
@@ -879,13 +1008,15 @@ it("official SDK opens fresh PKCE consent instead of looping on a read-only refr
       Cookie: consent.headers.get("set-cookie")!.split(";")[0],
       "Content-Type": "application/x-www-form-urlencoded",
     },
-    body: new URLSearchParams({ nonce, secret }),
+    body: new URLSearchParams({ nonce, secret, allow_offline: "yes" }),
   });
   expect(approved.status).toBe(302);
   const callback = new URL(approved.headers.get("location")!);
   expect(callback.searchParams.get("iss")).toBe(issuer);
   await transport.finishAuth(callback.searchParams.get("code")!);
   expect(savedTokens.scope.split(" ")).toContain("calls:write");
+  expect(savedTokens.scope.split(" ")).toContain("offline_access");
+  expect(typeof savedTokens.refresh_token).toBe("string");
   await transport.send(request);
   expect(messages.at(-1)?.result.isError).not.toBe(true);
   expect(JSON.parse(messages.at(-1).result.content[0].text).request.state).toBe(

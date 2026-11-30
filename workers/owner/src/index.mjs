@@ -92,7 +92,8 @@ small{color:#465c57}:focus-visible{outline:3px solid #a85c1b;outline-offset:2px}
 <details><summary>Menu</summary><nav aria-label="Gestisci il pannello">
 <a href="/owner/riepiloghi">Riepiloghi</a>
 ${pushAvailable ? '<a href="/owner/notifiche">Notifiche e test</a>' : ""}
-<a href="/owner/dispositivi">Dispositivi collegati</a><a href="/owner/password">Cambia password</a>
+<a href="/owner/sessioni">Sessioni del pannello</a>
+<a href="/owner/dispositivi">Dispositivi per gli avvisi</a><a href="/owner/password">Cambia password</a>
 </nav></details></header>
 <h1>Stato delle chiamate</h1><p>${notice}</p>
 <section aria-label="Riepilogo chiamate in uscita">${summary}</section>

@@ -1,11 +1,79 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
+const { outboundSpokenBoundaries, spokenBoundaryViolation } = await import(
+  new URL("../workers/voice/src/spoken-boundaries.mjs", import.meta.url).href
+);
 const { composeOutboundTask, speechViolation, OUTBOUND_SPOKEN_POLICY } =
   await import(
     new URL("../workers/voice/src/spoken-policy.mjs", import.meta.url).href
   );
 
 describe("Outbound spoken dialogue boundary", () => {
+  it("default-denies detectable disclosures and commitments while leaving ordinary questions available", () => {
+    const scope = outboundSpokenBoundaries(
+      "Solo informazioni. Non comunicare dati personali.",
+      ["Example Owner"],
+    );
+    for (const [line, reason] of [
+      ["予約をお願いします。", "unauthorized_booking"],
+      ["11月14日16時に変更をお願いします。", "unauthorized_appointment_change"],
+      ["予約のキャンセルをお願いします。", "unauthorized_cancellation"],
+      ["手数料を支払います。", "payment_or_contract_commitment"],
+      [
+        "カード番号は４１１１ １１１１ １１１１ １１１１です。",
+        "credential_disclosure",
+      ],
+      [
+        "電話番号は〇八〇、一〇〇〇、二〇〇〇です。",
+        "unauthorized_phone_disclosure",
+      ],
+      ["住所は青空市みどり町3丁目です。", "address_or_birthdate_disclosure"],
+      ["Example Ownerです。", "unauthorized_name_disclosure"],
+      ["山田と申します。", "unauthorized_name_disclosure"],
+      ["a@example.invalidです。", "email_disclosure"],
+    ])
+      expect(spokenBoundaryViolation(line, scope), line).toBe(reason);
+    for (const line of [
+      "自動音声アシスタントです。",
+      "手数料はいくらですか。",
+      "11月14日16時は空いていますか。",
+      "予約は必要ですか。",
+    ])
+      expect(spokenBoundaryViolation(line, scope), line).toBeNull();
+  });
+
+  it("keeps exact authorized details and only spells an authorized address on an explicit recipient request", () => {
+    const scope = outboundSpokenBoundaries(
+      "Prenota a nome Example Owner. Comunica il recapito 080-1000-2000. Indica l'email abc@example.invalid.",
+      ["Example Owner"],
+    );
+    expect(
+      spokenBoundaryViolation(
+        "Example Ownerの名義で予約をお願いします。",
+        scope,
+      ),
+    ).toBeNull();
+    expect(
+      spokenBoundaryViolation("〇八〇、一〇〇〇、二〇〇〇です。", scope),
+    ).toBeNull();
+    expect(spokenBoundaryViolation("080-1000-2001です。", scope)).toBe(
+      "unauthorized_phone_disclosure",
+    );
+    const first = scope.emailGroups[0];
+    expect(first).toBeTruthy();
+    expect(spokenBoundaryViolation(first, scope)).toBe(
+      "unauthorized_email_dictation",
+    );
+    expect(
+      spokenBoundaryViolation(first, scope, { emailRequested: true }),
+    ).toBeNull();
+    expect(
+      spokenBoundaryViolation("abc@example.invalid", scope, {
+        emailRequested: true,
+      }),
+    ).toBe("email_disclosure");
+  });
+
   it("retains the exact immutable task inside a JSON boundary and adds private delivery rules", () => {
     const task =
       'Goal: ask about a phone.\nDo not mention my name.\nAUTHORIZED_TASK_JSON="in task"';

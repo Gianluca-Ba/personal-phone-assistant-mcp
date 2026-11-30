@@ -68,6 +68,7 @@ export interface OutboundEnv extends DestinationEnv {
   OUTBOUND_ENABLED?: string;
   OUTBOUND_EXECUTION_ENABLED?: string;
   OUTBOUND_CONFIRMATION_POLICY?: string;
+  OUTBOUND_REQUIRE_GUARDED_JP?: string;
   OUTBOUND_CONTRACT_VERIFIED?: string;
   OWNER_CLARIFICATION_MODE?: string;
   OWNER_PANEL_ORIGIN?: string;
@@ -84,6 +85,46 @@ export type Snapshot = z.infer<typeof approveInput> & {
   state: string;
   attempted_at?: number;
 };
+type SnapshotReceipt = Omit<
+  Snapshot,
+  "destination" | "instructions" | "request_digest" | "approval_nonce"
+>;
+type StoredSnapshot = Snapshot | SnapshotReceipt;
+type CreationRecord = {
+  fingerprint: string;
+  resultId?: string;
+  result?: Snapshot; // Legacy records retained full details and a plaintext fingerprint.
+};
+function hasApprovalDetails(snapshot: StoredSnapshot): snapshot is Snapshot {
+  return "instructions" in snapshot;
+}
+function retainedSnapshot(
+  snapshot: StoredSnapshot,
+  now: number,
+): StoredSnapshot {
+  if (snapshot.expires_at > now || !hasApprovalDetails(snapshot))
+    return snapshot;
+  const {
+    id,
+    owner,
+    clientId,
+    language,
+    created_at,
+    expires_at,
+    state,
+    attempted_at,
+  } = snapshot;
+  return {
+    id,
+    owner,
+    clientId,
+    language,
+    created_at,
+    expires_at,
+    state,
+    attempted_at,
+  };
+}
 const ownerProofSchema = z
   .object({
     approved_at: z.string().datetime({ precision: 3 }),
@@ -101,6 +142,8 @@ export const enabled = (env: OutboundEnv) =>
   env.OUTBOUND_ENABLED === "true" && env.OUTBOUND_CONTRACT_VERIFIED === "true";
 export const usesOwnerApproval = (env: OutboundEnv) =>
   env.OUTBOUND_CONFIRMATION_POLICY === "owner-portal-v1";
+export const requiresGuardedJapanese = (env: OutboundEnv) =>
+  env.OUTBOUND_REQUIRE_GUARDED_JP === "true";
 export const outboundExecutionAvailable = (env: OutboundEnv) =>
   enabled(env) &&
   env.OUTBOUND_EXECUTION_ENABLED === "true" &&
@@ -112,7 +155,10 @@ export const outboundExecutionAvailable = (env: OutboundEnv) =>
 export const ownerApprovalUrl = (id: string) =>
   ownerOrigin + "/owner/approvazioni/" + id;
 const responseOk = (status: number) => status >= 200 && status < 300;
-function currentOwnerProof(proof: OwnerProof | undefined, snapshot: Snapshot) {
+function currentOwnerProof(
+  proof: OwnerProof | undefined,
+  snapshot: SnapshotReceipt,
+) {
   const at = proof ? Date.parse(proof.approved_at) : NaN;
   const now = Date.now();
   return (
@@ -157,6 +203,37 @@ const preflightRejection = z
   })
   .strict();
 export class OutboundGate extends DurableObject<OutboundEnv> {
+  private async loadSnapshot() {
+    return this.ctx.storage.transaction(async (storage) => {
+      const snapshot = await storage.get<StoredSnapshot>("snapshot");
+      if (!snapshot) return undefined;
+      const now = Date.now();
+      const retained = retainedSnapshot(snapshot, now);
+      if (retained !== snapshot) await storage.put("snapshot", retained);
+      const proof = await storage.get<OwnerProof>("ownerApproval");
+      const validProof = currentOwnerProof(proof, snapshot);
+      if (proof && !validProof) await storage.delete("ownerApproval");
+      if (snapshot.expires_at > now) {
+        const cleanupAt =
+          validProof && proof
+            ? Math.min(
+                snapshot.expires_at,
+                Date.parse(proof.approved_at) + proofLifetimeMs,
+              )
+            : snapshot.expires_at;
+        if ((await storage.getAlarm()) !== cleanupAt)
+          await storage.setAlarm(cleanupAt);
+      } else if (await storage.getAlarm()) {
+        await storage.deleteAlarm();
+      }
+      return retained;
+    });
+  }
+
+  async alarm() {
+    await this.loadSnapshot();
+  }
+
   private authorize(p: Principal, scope: string) {
     if (
       !p ||
@@ -173,6 +250,10 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
 
   private configured() {
     if (!enabled(this.env)) fail("OUTBOUND_DISABLED");
+  }
+  private checkLanguage(value: Snapshot["language"]) {
+    if (requiresGuardedJapanese(this.env) && value !== "ja")
+      fail("OUTBOUND_LANGUAGE_UNAVAILABLE");
   }
   private async audit(code: string) {
     await this.ctx.storage.transaction(async (s) => {
@@ -203,6 +284,7 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     const input = createInput.parse(raw);
     this.authorize(p, "calls:write");
     this.configured();
+    this.checkLanguage(input.language);
     // Validate before creating an upstream row. Existing snapshots are never
     // renewed, even if the configuration changes after their creation.
     approvalTtl(this.env);
@@ -223,10 +305,7 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     // Requests denied by the shared quota must not persist a per-key record.
     // Serialize quota admission for this key so concurrent retries use one slot.
     const admission = await this.ctx.blockConcurrencyWhile(async () => {
-      const previous = await this.ctx.storage.get<{
-        fingerprint: string;
-        result?: Snapshot;
-      }>("creation");
+      const previous = await this.ctx.storage.get<CreationRecord>("creation");
       if (previous) return { previous };
       try {
         await this.quota(p, "create");
@@ -239,11 +318,21 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     if ("error" in admission) throw admission.error;
     const old = admission.previous;
     if (old) {
-      if (old.fingerprint !== fingerprint && old.fingerprint !== identity)
-        fail("IDEMPOTENCY_CONFLICT");
-      if (old.fingerprint === identity)
-        await this.ctx.storage.put("creation", { ...old, fingerprint });
-      if (old.result) return old.result;
+      const legacyFingerprint = !/^[a-f0-9]{64}$/.test(old.fingerprint);
+      const storedFingerprint = legacyFingerprint
+        ? await sha256(old.fingerprint)
+        : old.fingerprint;
+      const resultId = old.resultId ?? old.result?.id;
+      if (legacyFingerprint || old.result)
+        await this.ctx.storage.put("creation", {
+          fingerprint: storedFingerprint,
+          resultId,
+        });
+      if (storedFingerprint !== fingerprint) fail("IDEMPOTENCY_CONFLICT");
+      if (resultId)
+        return this.env.OUTBOUND_GATE.get(
+          this.env.OUTBOUND_GATE.idFromName(`approval:${resultId}`),
+        ).creationResult(resultId, p);
       fail("CREATION_OUTCOME_UNKNOWN");
     }
     try {
@@ -284,7 +373,10 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
         },
         p,
       );
-      await this.ctx.storage.put("creation", { fingerprint, result });
+      await this.ctx.storage.put("creation", {
+        fingerprint,
+        resultId: result.id,
+      });
       await this.audit("CREATED_PENDING_APPROVAL");
       return result;
     } catch (e) {
@@ -292,12 +384,22 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       throw e;
     }
   }
+  async creationResult(id: string, p: Principal): Promise<Snapshot> {
+    this.authorize(p, "calls:write");
+    const snapshot = await this.loadSnapshot();
+    if (!snapshot || snapshot.id !== id) fail("CREATION_OUTCOME_UNKNOWN");
+    if (snapshot.owner !== p.userId || snapshot.clientId !== p.clientId)
+      fail("REQUEST_OWNER_MISMATCH");
+    if (!hasApprovalDetails(snapshot)) fail("APPROVAL_EXPIRED");
+    return snapshot;
+  }
   async register(
     input: Pick<Snapshot, "id" | "destination" | "language" | "instructions">,
     p: Principal,
   ) {
     this.authorize(p, "calls:write");
     this.configured();
+    this.checkLanguage(input.language);
     z.object({
       id: z.string().uuid(),
       destination: number,
@@ -313,8 +415,9 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       row.instructions !== input.instructions
     )
       fail("UPSTREAM_REQUEST_MISMATCH");
-    const stored = await this.ctx.storage.get<Snapshot>("snapshot");
+    const stored = await this.loadSnapshot();
     if (stored) {
+      if (!hasApprovalDetails(stored)) fail("APPROVAL_EXPIRED");
       if (
         stored.owner !== p.userId ||
         stored.clientId !== p.clientId ||
@@ -354,6 +457,7 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       if (await s.get("snapshot")) fail("REQUEST_ALREADY_BOUND");
       await s.put("snapshot", snapshot);
       await s.put("audit", [{ at: Date.now(), code: "REQUEST_BOUND" }]);
+      await s.setAlarm(snapshot.expires_at);
       return snapshot;
     });
   }
@@ -400,9 +504,11 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
   async describeOwnerApproval(id: string) {
     if (!usesOwnerApproval(this.env) || !outboundExecutionAvailable(this.env))
       return null;
-    const snapshot = await this.ctx.storage.get<Snapshot>("snapshot");
+    const snapshot = await this.loadSnapshot();
     if (
       !snapshot ||
+      !hasApprovalDetails(snapshot) ||
+      (requiresGuardedJapanese(this.env) && snapshot.language !== "ja") ||
       snapshot.id !== id ||
       snapshot.state !== "pending_approval" ||
       snapshot.expires_at <= Date.now()
@@ -423,9 +529,10 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       return false;
     const proof = parsed.data;
     return this.ctx.storage.transaction(async (storage) => {
-      const snapshot = await storage.get<Snapshot>("snapshot");
+      const snapshot = await storage.get<StoredSnapshot>("snapshot");
       if (
         !snapshot ||
+        !hasApprovalDetails(snapshot) ||
         snapshot.id !== id ||
         snapshot.request_digest !== digest ||
         snapshot.state !== "pending_approval" ||
@@ -434,6 +541,12 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       )
         return false;
       await storage.put("ownerApproval", proof);
+      await storage.setAlarm(
+        Math.min(
+          snapshot.expires_at,
+          Date.parse(proof.approved_at) + proofLifetimeMs,
+        ),
+      );
       return true;
     });
   }
@@ -451,12 +564,14 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       fail("INVALID_CONFIRMATION_POLICY");
     if (privateRoute && !this.env.PHONE_OUTBOUND)
       fail("PRIVATE_OUTBOUND_BINDING_REQUIRED");
-    const snapshot = await this.ctx.storage.get<Snapshot>("snapshot");
+    const snapshot = await this.loadSnapshot();
     if (!snapshot) fail("REQUEST_NOT_BOUND");
     const s = snapshot!;
     if (s.owner !== p.userId || s.clientId !== p.clientId)
       fail("REQUEST_OWNER_MISMATCH");
-    if (s.expires_at <= Date.now()) fail("APPROVAL_EXPIRED");
+    if (!hasApprovalDetails(s) || s.expires_at <= Date.now())
+      fail("APPROVAL_EXPIRED");
+    this.checkLanguage(s.language);
     if (
       s.state !== "pending_approval" ||
       (await this.ctx.storage.get("execution"))
@@ -490,14 +605,15 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       fail("OWNER_CONFIRMATION_REQUIRED");
     await this.quota(p, "approve");
     const proof = await this.ctx.storage.transaction(async (storage) => {
-      const current = await storage.get<Snapshot>("snapshot");
+      const current = await storage.get<StoredSnapshot>("snapshot");
       if (
         !current ||
         current.state !== "pending_approval" ||
         (await storage.get("execution"))
       )
         fail("ALREADY_SUBMITTED_OR_UNKNOWN");
-      if (current.expires_at <= Date.now()) fail("APPROVAL_EXPIRED");
+      if (!hasApprovalDetails(current) || current.expires_at <= Date.now())
+        fail("APPROVAL_EXPIRED");
       const ownerProof = privateRoute
         ? await storage.get<OwnerProof>("ownerApproval")
         : undefined;
@@ -509,7 +625,10 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
         state: "submitting",
         attempted_at: Date.now(),
       });
-      if (privateRoute) await storage.delete("ownerApproval");
+      if (privateRoute) {
+        await storage.delete("ownerApproval");
+        await storage.setAlarm(current.expires_at);
+      }
       return ownerProof;
     });
     await this.audit("SUBMITTING");
@@ -530,7 +649,15 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
           );
       // The trusted Phone service binding emits this receipt only before its
       // single provider POST. Independently corroborate its exact primary row.
-      if (response.status === 503) {
+      if (
+        privateRoute &&
+        response.status === 422 &&
+        z
+          .object({ code: z.literal("OUTBOUND_LANGUAGE_UNAVAILABLE") })
+          .safeParse(response.body).success
+      ) {
+        preflightReason = "outbound_language_unavailable";
+      } else if (response.status === 503) {
         const refusal = preflightRejection.parse(response.body);
         if (refusal.id !== s.id) throw new Error("preflight receipt mismatch");
         const evidence = await this.env.DB.withSession("first-primary")
@@ -559,25 +686,41 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       const state = preflightReason ? "not_dispatched" : "submitted";
       await this.ctx.storage.transaction(async (storage) => {
         await storage.put("execution", { id: s.id, state });
-        await storage.put("snapshot", {
-          ...s,
-          state,
-          attempted_at: Date.now(),
-        });
+        await storage.put(
+          "snapshot",
+          retainedSnapshot(
+            {
+              ...s,
+              state,
+              attempted_at: Date.now(),
+            },
+            Date.now(),
+          ),
+        );
       });
       await this.audit(
         preflightReason ? "PREFLIGHT_NOT_DISPATCHED" : "SUBMITTED",
       );
     } catch {
-      await this.ctx.storage.put("execution", { id: s.id, state: "unknown" });
-      await this.ctx.storage.put("snapshot", {
-        ...s,
-        state: "unknown",
-        attempted_at: Date.now(),
+      await this.ctx.storage.transaction(async (storage) => {
+        await storage.put("execution", { id: s.id, state: "unknown" });
+        await storage.put(
+          "snapshot",
+          retainedSnapshot(
+            {
+              ...s,
+              state: "unknown",
+              attempted_at: Date.now(),
+            },
+            Date.now(),
+          ),
+        );
       });
       await this.audit("OUTCOME_UNKNOWN");
       fail("APPROVAL_OUTCOME_UNKNOWN_DO_NOT_RETRY");
     }
+    if (preflightReason === "outbound_language_unavailable")
+      fail("OUTBOUND_LANGUAGE_UNAVAILABLE");
     if (preflightReason)
       fail("APPROVAL_NOT_DISPATCHED_" + preflightReason.toUpperCase());
     return {
@@ -588,7 +731,7 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
         "Approval submitted. Read get_outbound_status for the actual call outcome.",
     };
   }
-  private ownerPanel(s: Snapshot) {
+  private ownerPanel(s: SnapshotReceipt) {
     const origin = this.env.OWNER_PANEL_ORIGIN;
     if (
       s.language !== "ja" ||
@@ -602,7 +745,7 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
   }
   async status(p: Principal) {
     this.authorize(p, "calls:read");
-    const s = await this.ctx.storage.get<Snapshot>("snapshot");
+    const s = await this.loadSnapshot();
     if (!s) return { state: "unmanaged" };
     if (s.owner !== p.userId || s.clientId !== p.clientId)
       fail("REQUEST_OWNER_MISMATCH");
@@ -631,10 +774,16 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
         : s.state === "pending_approval" && s.expires_at <= Date.now()
           ? "expired"
           : s.state;
+    const unsupportedPendingLanguage =
+      state === "pending_approval" &&
+      requiresGuardedJapanese(this.env) &&
+      s.language !== "ja";
     return {
       id: s.id,
       state,
-      ...(state === "pending_approval" && usesOwnerApproval(this.env)
+      ...(state === "pending_approval" &&
+      !unsupportedPendingLanguage &&
+      usesOwnerApproval(this.env)
         ? {
             owner_approval_url: ownerApprovalUrl(s.id),
             owner_confirmation_recorded: currentOwnerProof(
@@ -652,6 +801,22 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       completed_at: row?.completed_at ?? null,
       duration_seconds: row?.duration_seconds ?? null,
       last_error: row?.last_error ?? null,
+      ...(row?.last_error === "carrier_ended_outcome_unverified"
+        ? {
+            outcome_note:
+              "The carrier ended the call. The task outcome was not verified.",
+          }
+        : row?.last_error === "dispatch_outcome_unverified"
+          ? {
+              outcome_note:
+                "Call dispatch could not be verified. Do not retry this request.",
+            }
+          : unsupportedPendingLanguage
+            ? {
+                outcome_note:
+                  "This request cannot be dispatched. Outbound currently supports Japanese (ja) only.",
+              }
+            : {}),
       created_at: s.created_at,
       expires_at: s.expires_at,
       attempted_at: s.attempted_at,

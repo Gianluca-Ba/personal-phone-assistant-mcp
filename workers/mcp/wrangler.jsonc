@@ -40,6 +40,7 @@
     "OUTBOUND_APPROVAL_TTL_MINUTES": "30",
     "OUTBOUND_EXECUTION_ENABLED": "true",
     "OUTBOUND_CONFIRMATION_POLICY": "owner-portal-v1",
+    // Set OUTBOUND_REQUIRE_GUARDED_JP to "true" when Phone requires guarded Japanese dispatch.
     "OUTBOUND_PRIVATE_ALLOWLIST_CONFIGURED": "true",
   },
   "durable_objects": {

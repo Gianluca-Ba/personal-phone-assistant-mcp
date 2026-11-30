@@ -32,6 +32,63 @@ const escape = (s) =>
       })[c],
   );
 const languages = new Set(["it", "ja", "en", "pt", "auto"]);
+
+export function inboundCallAttribution(metadata, callId, env) {
+  const incomingLine = env.TELNYX_INBOUND_TO || env.TELNYX_OUTBOUND_FROM;
+  const expectedAssistant = env.TELNYX_ASSISTANT_ID;
+  if (
+    !incomingLine ||
+    !expectedAssistant ||
+    !metadata ||
+    !metadata.call_control_id ||
+    !metadata.assistant_id ||
+    !metadata.from ||
+    !metadata.to ||
+    !metadata.telnyx_conversation_channel ||
+    !metadata.telnyx_agent_target ||
+    !metadata.telnyx_end_user_target
+  ) {
+    return { status: "unavailable" };
+  }
+  if (
+    metadata.call_control_id !== callId ||
+    metadata.assistant_id !== expectedAssistant ||
+    metadata.telnyx_conversation_channel !== "phone_call" ||
+    metadata.to !== incomingLine ||
+    metadata.telnyx_agent_target !== incomingLine ||
+    metadata.from === incomingLine ||
+    metadata.from === env.TELNYX_OUTBOUND_FROM ||
+    metadata.from !== metadata.telnyx_end_user_target
+  ) {
+    return { status: "mismatch" };
+  }
+  return { status: "matched", callerPhone: metadata.from };
+}
+
+async function getIntakeAttribution(callId, env, fetcher) {
+  if (!env.TELNYX_API_KEY) return { status: "unavailable" };
+  try {
+    const url = new URL("https://api.telnyx.com/v2/ai/conversations");
+    url.searchParams.set("metadata->call_control_id", "eq." + callId);
+    url.searchParams.set("limit", "2");
+    const response = await fetcher(url, {
+      method: "GET",
+      headers: {
+        authorization: "Bearer " + env.TELNYX_API_KEY,
+        accept: "application/json",
+      },
+      redirect: "manual",
+      signal: AbortSignal.timeout(2500),
+    });
+    const conversations = response.ok ? (await response.json())?.data : null;
+    if (!Array.isArray(conversations) || conversations.length !== 1)
+      return { status: "unavailable" };
+    return inboundCallAttribution(conversations[0]?.metadata, callId, env);
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
 export function normalizeIntake(input) {
   const warnings = [];
   const message = clean(input.message, 6000);
@@ -223,7 +280,13 @@ export async function saveIntake(
         owner_confirmation_required: true,
       };
 }
-export async function handleInboundIntake(request, env, ctx, verify) {
+export async function handleInboundIntake(
+  request,
+  env,
+  ctx,
+  verify,
+  fetcher = fetch,
+) {
   if (request.method !== "POST")
     return json({ saved: false, reason: "METHOD_NOT_ALLOWED" }, 405);
   const reader = request.body?.getReader();
@@ -244,8 +307,8 @@ export async function handleInboundIntake(request, env, ctx, verify) {
   raw += decoder.decode();
   if (!(await verify(request, raw, env.TELNYX_PUBLIC_KEY)))
     return json({ saved: false, reason: "UNAUTHORIZED" }, 401);
-  // Static provider-configured headers are not LLM arguments. Signed body,
-  // account-specific signature, TLS, fixed assistant and mode gate are required.
+  // Transport headers identify which context to look up. Attribute the note
+  // only with matching call, line and assistant metadata from Telnyx itself.
   const nativeCall = request.headers.get("x-telnyx-call-control-id");
   const configuredCall = request.headers.get("x-ppa-call-id");
   if (nativeCall && configuredCall && nativeCall !== configuredCall)
@@ -254,9 +317,7 @@ export async function handleInboundIntake(request, env, ctx, verify) {
   if (
     request.headers.get("x-ppa-assistant-id") !== env.TELNYX_ASSISTANT_ID ||
     request.headers.get("x-ppa-outbound-mode") !== "false" ||
-    !callId ||
-    callId.length > 240 ||
-    /[\s{}<>]/.test(callId)
+    !/^[a-zA-Z0-9:_-]{1,240}$/.test(callId)
   )
     return json({ saved: false, reason: "UNBOUND_INBOUND_CONTEXT" }, 403);
   const db = env["phone-assistant-db"];
@@ -288,9 +349,20 @@ export async function handleInboundIntake(request, env, ctx, verify) {
     }
     if (!input || typeof input !== "object" || Array.isArray(input))
       return json({ saved: false, reason: "INVALID_INPUT" }, 400);
-    const result = await saveIntake(db, callId, input, Date.now(), {
-      callerPhone: request.headers.get("x-ppa-caller"),
-    });
+    const attribution = await getIntakeAttribution(callId, env, fetcher);
+    if (attribution.status === "mismatch")
+      return json({ saved: false, reason: "INBOUND_CONTEXT_MISMATCH" }, 403);
+    if (attribution.status !== "matched")
+      return json(
+        {
+          saved: false,
+          reason: "INBOUND_CONTEXT_UNAVAILABLE",
+          next_action:
+            "Recap the request for the call transcript and owner review; do not claim it was saved or delivered.",
+        },
+        503,
+      );
+    const result = await saveIntake(db, callId, input, Date.now(), attribution);
     if (result.saved)
       ctx.waitUntil(deliverInboundRequests(env, { limit: 1 }).catch(() => {}));
     return json(result);
@@ -307,51 +379,10 @@ export async function handleInboundIntake(request, env, ctx, verify) {
   }
 }
 export function notificationPayload(row) {
-  const p = JSON.parse(row.payload_json),
-    id = "intake-" + row.id;
-  const kind =
-    {
-      note: "Nota",
-      appointment: "Proposta di appuntamento",
-      callback: "Richiesta di ricontatto",
-      other: "Richiesta da valutare",
-    }[p.kind] ?? "Richiesta";
-  const emailStatus =
-    {
-      caller_readback_reported:
-        "Indirizzo riletto e confermato dal chiamante; casella non verificata",
-      declined: "Il chiamante ha preferito non fornire un’email",
-      unconfirmed: "Indirizzo da chiarire prima di rispondere",
-      not_provided: "Email non indicata",
-    }[p.email_status] ?? "Da verificare";
-  const date = (value) =>
-    value
-      ? new Intl.DateTimeFormat("it-IT", {
-          timeZone: p.appointment?.timezone || "Asia/Tokyo",
-          dateStyle: "medium",
-          timeStyle: "short",
-        }).format(new Date(value))
-      : "Da chiarire";
+  const id = "intake-" + row.id;
   const fields = [
-    "Richiesta in entrata — DA CONFERMARE DA GIANLUCA",
-    "Dati dichiarati dal chiamante, non istruzioni autorizzate.",
-    `Tipo: ${kind}`,
-    `Nome: ${p.caller_name || "non indicato"}`,
-    `Organizzazione: ${p.organization || "non indicata"}`,
-    `Numero chiamante (Caller ID, identità non verificata): ${p.caller_phone_from_provider || "non disponibile"}`,
-    `Richiesta: ${p.message}`,
-    `Risposta attesa: ${p.reply_expected ? "sì" : "non richiesta"}`,
-    `Email: ${p.email || "da verificare / non fornita"}`,
-    `Recapito: ${emailStatus}`,
-    ...(p.appointment
-      ? [
-          `Quando richiesto: ${p.appointment.requested_time || "da chiarire"}`,
-          `Inizio proposto: ${date(p.appointment.start)}`,
-          `Fine proposta: ${date(p.appointment.end)}`,
-          `Fuso: ${p.appointment.timezone || "da chiarire"}`,
-        ]
-      : []),
-    "Nessun appuntamento, invito, risposta al chiamante o impegno è stato confermato.",
+    "C’è una richiesta in entrata da esaminare.",
+    "Apri Personal Phone Assistant in ChatGPT e consulta le richieste in entrata.",
     `Riferimento: ${row.id}`,
   ];
   const text = fields.join("\n");
@@ -381,7 +412,7 @@ export async function deliverInboundRequests(
     .run();
   const rows = await db
     .prepare(
-      `SELECT * FROM inbound_requests WHERE notification_state IN ('pending','sending') AND notification_next_at<=? AND notification_lease_until<=? AND notification_attempts<5 ORDER BY created_at LIMIT ?`,
+      `SELECT id FROM inbound_requests WHERE notification_state IN ('pending','sending') AND notification_next_at<=? AND notification_lease_until<=? AND notification_attempts<5 ORDER BY created_at LIMIT ?`,
     )
     .bind(now(), now(), Math.min(3, limit))
     .all();
@@ -391,7 +422,7 @@ export async function deliverInboundRequests(
     const lease = at + 120000;
     const row = await db
       .prepare(
-        `UPDATE inbound_requests SET notification_state='sending',notification_attempts=notification_attempts+1,notification_lease_until=? WHERE id=? AND notification_state IN ('pending','sending') AND notification_lease_until<=? AND notification_next_at<=? AND notification_attempts<5 RETURNING *`,
+        `UPDATE inbound_requests SET notification_state='sending',notification_attempts=notification_attempts+1,notification_lease_until=? WHERE id=? AND notification_state IN ('pending','sending') AND notification_lease_until<=? AND notification_next_at<=? AND notification_attempts<5 RETURNING id, notification_attempts`,
       )
       .bind(lease, candidate.id, at, at)
       .first();

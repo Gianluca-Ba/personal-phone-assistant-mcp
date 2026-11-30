@@ -900,7 +900,8 @@ async function dialogueFixture(instructions?: string, destination?: string) {
   const f = fixture();
   f.env.EXTERNAL_STT = "true";
   f.env.CONTROLLED_FAREWELL = "true";
-  if (instructions) f.row.instructions = instructions;
+  f.row.instructions =
+    instructions ?? "予約の変更を依頼してください。名前は言わないでください。";
   if (destination) f.row.destination_number = destination;
   await f.register();
   const media = new Socket();
@@ -1421,7 +1422,7 @@ it.each(["はい。", "ええ。", "そうですね。"])(
 it.each(["粗大ごみで出せますか。", "回収の予約をお願いします。"])(
   "forwards a standalone yes when a played request is awaiting an answer (%s)",
   async (question) => {
-    const f = await dialogueFixture();
+    const f = await dialogueFixture("粗大ごみ回収の予約をしてください。");
     recognitionTurn(f, "ご用件をどうぞ。", 1);
     await f.generate("spoken-question", question);
     const mark = f.media.frames.find((m: any) => m.event === "mark");
@@ -1440,6 +1441,79 @@ it.each(["粗大ごみで出せますか。", "回収の予約をお願いしま
     ).toBe(true);
   },
 );
+
+it("withholds generated disclosure and booking audio on an information-only call", async () => {
+  const f = await dialogueFixture(
+    "Raccogli soltanto informazioni. Non comunicare dati personali.",
+  );
+  recognitionTurn(f, "お電話番号を教えてください。", 1);
+  await f.generate("private-number", "080-1000-2000です。");
+  expect(f.b.responses.get("private-number").blockReason).toBe(
+    "unauthorized_phone_disclosure",
+  );
+  await f.generate("unapproved-booking", "それでは予約をお願いします。");
+  expect(f.b.responses.get("unapproved-booking").blockReason).toBe(
+    "unauthorized_booking",
+  );
+  expect(f.media.frames.filter((m: any) => m.event === "media")).toHaveLength(
+    0,
+  );
+});
+
+it("closes local sockets before Phone accepts terminal status and retries it from persisted state", async () => {
+  const f = await dialogueFixture();
+  const calls: any[] = [];
+  const alarms: number[] = [];
+  let available = false;
+  Object.assign(f.storage, {
+    setAlarm: async (at: number) => {
+      alarms.push(at);
+    },
+  });
+  f.env.PHONE_STATUS = {
+    updateOutboundStatus: async (value: any) => {
+      calls.push(value);
+      return { status: available ? 200 : 503 };
+    },
+  };
+  const socket = f.b.voice;
+  const hangup = {
+    id: "signed-fixture-hangup",
+    event_type: "call.hangup",
+    occurred_at: new Date().toISOString(),
+    payload: {
+      connection_id: f.env.VOICE_APP_ID,
+      call_control_id: "bound-call",
+      client_state: Buffer.from(
+        JSON.stringify({ request_id: rid, nonce: f.b.context.nonce }),
+      ).toString("base64"),
+      hangup_source: "callee",
+    },
+  };
+  const first = await f.b.onWebhook(hangup);
+  expect(first.status).toBe(503);
+  expect(f.b.ended).toBe(true);
+  expect(socket.readyState).toBe(3);
+  expect(f.media.readyState).toBe(3);
+  expect(calls).toHaveLength(1);
+  expect(alarms).toEqual([
+    f.b.context.terminal_status.retry_at,
+    f.b.context.terminal_status.retry_at,
+  ]);
+  expect((await f.b.onWebhook(hangup)).status).toBe(503);
+  expect(calls).toHaveLength(1);
+  available = true;
+  f.advance(5000);
+  f.b.context = null;
+  expect(await f.b.handleTerminalAlarm()).toBe(true);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual(calls[0]);
+  expect((await f.b.onWebhook(hangup)).status).toBe(200);
+  expect(calls).toHaveLength(2);
+  expect(
+    f.network.filter((n: any) => n.url.endsWith("/actions/hangup")),
+  ).toHaveLength(0);
+});
 it("preserves the first undelivered question through repeated checks during its fourth generation", async () => {
   const f = await firstDeliveredQuestionFixture(true);
   expect(f.b.context.initial_dialogue_response.id).toBe("cancelled-start-0");

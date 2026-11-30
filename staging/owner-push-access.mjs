@@ -1,9 +1,11 @@
 import { createHmac } from "node:crypto";
 import { outboundOwnerApprovalId } from "../workers/security/outbound-consent.mjs";
 import { ownerPanelEnabled } from "../workers/voice/src/owner-clarification.mjs";
+import { appleDeviceKind } from "../workers/voice/src/owner-push.mjs";
 import { sameSecret } from "../workers/voice/src/security.mjs";
 import {
   minOwnerPasswordLength,
+  ownerSessionLifetime as lifetime,
   requestStagePassword,
 } from "./owner-push-password.mjs";
 
@@ -11,6 +13,7 @@ const home = "/owner/";
 const access = home + "accesso";
 const passwordPath = home + "password";
 const devicePath = home + "dispositivi";
+const webSessionsPath = home + "sessioni";
 const notificationsPath = home + "notifiche";
 const summariesPath = home + "riepiloghi";
 const privateServices = new Set([
@@ -22,10 +25,10 @@ const callPath =
   /^\/owner\/calls\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const cookieName = "__Host-ppa-owner-stage";
 const productionCookieName = "__Host-ppa-owner";
-const lifetime = 8 * 60 * 60;
 const sessionFields = /^(\d{1,12})\.([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/;
 const authenticatedSessionFields =
-  /^v3\.(\d{1,12})\.([a-f0-9-]{36})\.(bootstrap|[a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/;
+  /^(v[34])\.(\d{1,12})\.([a-f0-9-]{36})\.(bootstrap|[a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/;
+const sessionId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/;
 const privateHeaders = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
@@ -33,9 +36,14 @@ const privateHeaders = {
 
 function privatePage(path) {
   return (
-    [home, passwordPath, devicePath, notificationsPath, summariesPath].includes(
-      path,
-    ) ||
+    [
+      home,
+      passwordPath,
+      devicePath,
+      webSessionsPath,
+      notificationsPath,
+      summariesPath,
+    ].includes(path) ||
     callPath.test(path ?? "") ||
     !!outboundOwnerApprovalId(path)
   );
@@ -150,10 +158,10 @@ function signature(env, data, revision, production) {
     .digest("base64url");
 }
 
-function authenticatedSessionSignature(env, data, production) {
+function authenticatedSessionSignature(env, data, production, version) {
   return createHmac("sha256", env.OWNER_PUSH_STORAGE_KEY)
     .update(
-      `ppa/${production ? "production" : "staging"}/owner-session/v3\n${env.OWNER_PANEL_ORIGIN}\n${data}`,
+      `ppa/${production ? "production" : "staging"}/owner-session/${version}\n${env.OWNER_PANEL_ORIGIN}\n${data}`,
     )
     .digest("base64url");
 }
@@ -172,25 +180,44 @@ function parseSession(token, env, production) {
   const authenticated = authenticatedSessionFields.exec(token);
   const parsed = authenticated ?? sessionFields.exec(token);
   if (!parsed) return null;
-  const [, expires, id, marker, signed] = parsed;
+  const [version, expires, id, marker, signed] = authenticated
+    ? parsed.slice(1)
+    : ["legacy", ...parsed.slice(1)];
   const second = Math.floor(Date.now() / 1000);
   const expiration = Number(expires);
-  if (expiration <= second || expiration > second + lifetime) return null;
+  if (
+    expiration <= second ||
+    expiration > second + lifetime ||
+    !sessionId.test(id)
+  )
+    return null;
   if (authenticated) {
     const expected = authenticatedSessionSignature(
       env,
       `${expires}.${id}.${marker}`,
       production,
+      version,
     );
     return sameSecret(signed, expected)
-      ? { revision: marker === "bootstrap" ? null : marker }
+      ? {
+          id,
+          expires: expiration,
+          version,
+          revision: marker === "bootstrap" ? null : marker,
+        }
       : null;
   }
   // Keep existing sessions valid during the transition. Once their full
   // lifetime has elapsed, the deployment can disable this legacy lookup.
   const cutoff = env.OWNER_SESSION_LEGACY_UNTIL;
   if (cutoff && !(Date.parse(cutoff) > Date.now())) return null;
-  return { data: expires + "." + id, mac: marker };
+  return {
+    id,
+    expires: expiration,
+    version,
+    data: expires + "." + id,
+    mac: marker,
+  };
 }
 
 function hasSession(parsed, env, revision, production) {
@@ -262,11 +289,38 @@ async function credentialResponse(env, operation, data) {
   return { status: 503 };
 }
 
-function sessionCookie(env, revision, production) {
-  const expiry = Math.floor(Date.now() / 1000) + lifetime;
-  const payload = `${expiry}.${crypto.randomUUID()}.${revision ?? "bootstrap"}`;
+async function sessionCookie(env, revision, production, request) {
+  const expires = Math.floor(Date.now() / 1000) + lifetime;
+  const id = crypto.randomUUID();
+  if (
+    production &&
+    !(await checkWebSession(env, { id, expires, revision }, request, true))
+  )
+    return null;
+  const payload = `${expires}.${id}.${revision ?? "bootstrap"}`;
   const name = production ? productionCookieName : cookieName;
-  return `${name}=v3.${payload}.${authenticatedSessionSignature(env, payload, production)}; Max-Age=${lifetime}; Path=/; HttpOnly; Secure; SameSite=Strict`;
+  const version = production ? "v4" : "v3";
+  return `${name}=${version}.${payload}.${authenticatedSessionSignature(env, payload, production, version)}; Max-Age=${lifetime}; Path=/; HttpOnly; Secure; SameSite=Strict`;
+}
+
+async function checkWebSession(
+  env,
+  { id, expires, revision },
+  request,
+  register,
+) {
+  try {
+    const result = await requestStagePassword(env, "web-session", {
+      id,
+      expires,
+      revision,
+      register,
+      kind: appleDeviceKind(request) ?? "other",
+    });
+    return result.status === 204;
+  } catch {
+    return false;
+  }
 }
 
 async function signIn(request, url, env, production) {
@@ -299,9 +353,10 @@ async function signIn(request, url, env, production) {
       auth.status === 400 ? 401 : auth.status,
       production,
     );
-  return redirect(target, {
-    "Set-Cookie": sessionCookie(env, auth.revision, production),
-  });
+  const cookie = await sessionCookie(env, auth.revision, production, request);
+  return cookie
+    ? redirect(target, { "Set-Cookie": cookie })
+    : loginForm(target, 503, production);
 }
 
 async function changePassword(request, url, env, production) {
@@ -335,16 +390,21 @@ async function changePassword(request, url, env, production) {
           method: "POST",
         });
     } catch {}
+  const cookie = await sessionCookie(
+    env,
+    changed.revision,
+    production,
+    request,
+  );
   const done = page(
     "Password aggiornata",
-    `<p>Usa la nuova password al prossimo accesso dagli altri dispositivi.</p><p><a href="${home}">Torna alla home</a></p>`,
+    cookie
+      ? `<p>Usa la nuova password al prossimo accesso dagli altri dispositivi.</p><p><a href="${home}">Torna alla home</a></p>`
+      : `<p>Accedi con la nuova password.</p><p><a href="${access}">Accedi</a></p>`,
     200,
     production,
   );
-  done.headers.set(
-    "Set-Cookie",
-    sessionCookie(env, changed.revision, production),
-  );
+  if (cookie) done.headers.set("Set-Cookie", cookie);
   return done;
 }
 
@@ -387,10 +447,27 @@ async function ownerAccess(request, url, env, production) {
     env,
     production,
   );
-  const session = parsed && (await credentialResponse(env, "state"));
-  let authenticated =
-    session?.status === 200 &&
-    hasSession(parsed, env, session.revision, production);
+  let authenticated = false;
+  let claims = parsed;
+  if (parsed) {
+    if (production && parsed.version !== "legacy") {
+      authenticated = await checkWebSession(
+        env,
+        parsed,
+        request,
+        parsed.version === "v3",
+      );
+    } else {
+      const signed = await credentialResponse(env, "state");
+      authenticated =
+        signed.status === 200 &&
+        hasSession(parsed, env, signed.revision, production);
+      if (authenticated && production) {
+        claims = { ...parsed, revision: signed.revision };
+        authenticated = await checkWebSession(env, claims, request, true);
+      }
+    }
+  }
   const password = !production && !authenticated && readBasicPassword(request);
   if (password) {
     const result = await credentialResponse(env, "verify", {
@@ -413,6 +490,8 @@ async function ownerAccess(request, url, env, production) {
   }
   if (path === passwordPath)
     return changePassword(request, url, env, production);
+  if (production && path === webSessionsPath)
+    return manageWebSessions(request, url, env, claims);
   const headers = new Headers(request.headers);
   headers.delete("Cookie");
   if (production) headers.delete("Authorization");
@@ -422,4 +501,76 @@ async function ownerAccess(request, url, env, production) {
       "Basic " + btoa("owner:" + env.OWNER_PANEL_SECRET),
     );
   return new Request(request, { headers });
+}
+
+async function manageWebSessions(request, url, env, { id, revision }) {
+  const title = "Sessioni del pannello";
+  const unavailable = () =>
+    page(
+      title,
+      "<p>Gestione delle sessioni temporaneamente non disponibile. Riprova.</p>",
+      503,
+      true,
+    );
+  if (!["GET", "POST"].includes(request.method)) return methodNotAllowed();
+  try {
+    if (request.method === "POST") {
+      if (!validFormPost(request, url))
+        return page(title, "<p>Riapri il pannello e riprova.</p>", 403, true);
+      const form = await readForm(request);
+      const target = form?.get("sessionId");
+      if (form?.size !== 1 || !sessionId.test(target ?? ""))
+        return page(title, "<p>Sessione non valida.</p>", 400, true);
+      const result = await requestStagePassword(env, "revoke-web-session", {
+        id,
+        revision,
+        target,
+      });
+      if (result.status === 401) return redirect(access);
+      if (result.status !== 204) return unavailable();
+      if (target === id)
+        return redirect(access, {
+          "Set-Cookie": `${productionCookieName}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Strict`,
+        });
+      return redirect(`${webSessionsPath}?revocata=1`);
+    }
+    const result = await requestStagePassword(env, "web-sessions", {
+      id,
+      revision,
+    });
+    if (result.status === 401) return redirect(access);
+    if (!result.ok) return unavailable();
+    const date = new Intl.DateTimeFormat("it-IT", {
+      timeZone: "Asia/Tokyo",
+      dateStyle: "short",
+      timeStyle: "short",
+    });
+    const labels = new Map([
+      ["iphone", "iPhone"],
+      ["ipad", "iPad"],
+      ["mac", "Mac"],
+      ["other", "Altro browser"],
+    ]);
+    const sessions = (await result.json()).filter(
+      (record) =>
+        sessionId.test(record.id) && Number.isSafeInteger(record.expires),
+    );
+    const rows = sessions.map((record) => {
+      const current = record.id === id;
+      return `<li><strong>${labels.get(record.kind) ?? "Browser"}${current ? " · Questa sessione" : ""}</strong><br><small>Scade ${date.format(1000 * record.expires)} (Tokyo)</small>
+<form method="post" action="${webSessionsPath}"><input type="hidden" name="sessionId" value="${record.id}"><button type="submit">${current ? "Esci da questa sessione" : "Revoca accesso"}</button></form></li>`;
+    });
+    return page(
+      title,
+      `<p><a href="${home}">Torna al pannello</a></p>
+${url.searchParams.get("revocata") === "1" ? '<p role="status">Accesso revocato per quella sessione.</p>' : ""}
+<p>La revoca scollega il singolo browser. Gestisci gli avvisi in <a href="${devicePath}">Dispositivi per gli avvisi</a>.</p>
+<p>Le sessioni aperte prima dell’aggiornamento compaiono al primo accesso al pannello. Il cambio password scollega tutte le sessioni precedenti.</p>
+<ul>${rows.join("")}</ul>`,
+      200,
+      true,
+    );
+  } catch {
+    return unavailable();
+  }
 }

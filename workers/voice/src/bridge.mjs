@@ -25,6 +25,11 @@ import {
 } from "./spelling.mjs";
 import { composeOutboundTask, speechViolation } from "./spoken-policy.mjs";
 import {
+  configuredSpokenNames,
+  outboundSpokenBoundaries,
+  spokenBoundaryViolation,
+} from "./spoken-boundaries.mjs";
+import {
   appointmentMismatch,
   playedAppointmentQuestion,
   recipientAppointmentOffer,
@@ -123,6 +128,7 @@ export class VoiceBridge {
     this.now = now;
     this.responses = new Map();
     this.spellingPlan = null;
+    this.spokenBoundaries = null;
     this.incoming = new Map();
     this.sttQueue = [];
     this.webhookOperations = new Map();
@@ -2951,6 +2957,20 @@ export class VoiceBridge {
           // feedback in the supported tool-result channel, never fake a
           // recipient turn or send an unsupported system message.
         }
+        if (!response.suppressed && response.bytes) {
+          const boundary = spokenBoundaryViolation(
+            response.text,
+            (this.spokenBoundaries ??= outboundSpokenBoundaries(
+              this.context.instructions,
+              configuredSpokenNames(this.env.OUTBOUND_FORBIDDEN_NAMES),
+            )),
+            {
+              emailRequested:
+                this.recipientRequestedEmail && !this.recipientDeclinedEmail,
+            },
+          );
+          if (boundary) await this.rejectSpokenResponse(id, boundary);
+        }
         if (response.overlongAudio && !response.suppressed) {
           if (response.completedAt - response.createdAt >= MAX_GENERATION_MS) {
             await this.rejectSpokenResponse(id, "generation_timeout");
@@ -3187,6 +3207,88 @@ export class VoiceBridge {
     );
     if (!r.ok) throw Error("Status delivery failed");
   }
+  stopLocalMedia() {
+    if (this.ended) return;
+    this.ended = true;
+    this.cleanup();
+  }
+  deliverTerminalStatus() {
+    this.terminalDelivery ??= this.attemptTerminalStatus().finally(() => {
+      this.terminalDelivery = null;
+    });
+    return this.terminalDelivery;
+  }
+  async attemptTerminalStatus() {
+    const pending = this.context.terminal_status;
+    if (!pending || pending.delivered) return true;
+    const retention = pending.finished_at + 86400000;
+    const retryDelays = [5000, 15000, 30000, 60000];
+    if (pending.attempts > retryDelays.length || this.now() >= retention)
+      return false;
+    if (this.now() < pending.retry_at) {
+      await this.storage.setAlarm?.(pending.retry_at);
+      return false;
+    }
+    const delay = retryDelays[pending.attempts++];
+    pending.retry_at = this.now() + (delay ?? 0);
+    // Arm the retry before delivery in case this instance is interrupted.
+    await this.storage.setAlarm?.(delay ? pending.retry_at : retention);
+    await this.persist();
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(Error("Status delivery timed out")),
+        4000,
+      );
+    });
+    // A previous carrier event may have persisted the local ID but failed to
+    // update D1. Reuse the verified binding before delivering terminal status.
+    const delivery = this.bindCall(this.context.call_id).then(() =>
+      this.callback(pending.status, pending.duration ?? undefined),
+    );
+    try {
+      await Promise.race([timeout, delivery]);
+    } catch {
+      if (delay)
+        await this.storage.setAlarm?.(
+          Math.max(pending.retry_at, this.now() + 1000),
+        );
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+    pending.delivered = true;
+    await this.persist();
+    await this.storage.setAlarm?.(retention);
+    if (pending.failure_detail)
+      await this.env.DB.prepare(
+        "UPDATE outbound_requests SET last_error = ? WHERE id = ? AND callback_token = ? AND telnyx_call_id = ? AND status = 'failed'",
+      )
+        .bind(
+          pending.failure_detail,
+          this.context.request_id,
+          this.context.callback_token,
+          this.context.call_id,
+        )
+        .run()
+        .catch(() => {});
+    // Publish the latest audio audit even if the status succeeded on the alarm.
+    await this.bindConversation(true).catch(() => {});
+    return true;
+  }
+  async handleTerminalAlarm() {
+    await this.load();
+    const pending = this.context?.terminal_status;
+    if (
+      !pending ||
+      pending.delivered ||
+      this.now() >= pending.finished_at + 86400000
+    )
+      return false;
+    this.stopLocalMedia();
+    await this.deliverTerminalStatus().catch(() => {});
+    return true;
+  }
   async onWebhook(event) {
     if (this.webhookOperations.has(event.id))
       return this.webhookOperations.get(event.id);
@@ -3224,12 +3326,12 @@ export class VoiceBridge {
     const hangup = event.event_type === "call.hangup";
     if (
       hangup &&
-      this.context.call_id &&
-      this.context.call_id === payload.call_control_id
+      this.context.call_id === payload.call_control_id &&
+      this.context.call_id
     )
-      this.ownerClarification?.finish("ended");
-    await this.bindCall(payload.call_control_id);
-    if (hangup) this.ownerClarification?.finish("ended");
+      this.stopLocalMedia();
+    else await this.bindCall(payload.call_control_id);
+    if (hangup) this.stopLocalMedia();
     if (
       (this.context.terminal_at || this.context.close_dispatched) &&
       event.event_type !== "call.hangup"
@@ -3260,7 +3362,7 @@ export class VoiceBridge {
           )
         : 0;
       const cause = carrierCause(payload);
-      this.context.carrier_cause = cause;
+      this.context.carrier_cause ??= cause;
       // A specific carrier time limit is different from a model session error.
       // Never infer either of them from elapsed time or free-form SIP text.
       const failure = this.context.failure
@@ -3271,7 +3373,7 @@ export class VoiceBridge {
       const status = failure
         ? "failed"
         : statusForEnd(payload, !!this.context.answered_at);
-      this.context.end_reason =
+      this.context.end_reason ??=
         failure ??
         (!["unspecified", "normal_clearing"].includes(cause)
           ? "carrier_" + cause
@@ -3280,21 +3382,18 @@ export class VoiceBridge {
             : this.context.system_farewell_played
               ? "controlled_farewell"
               : "carrier_hangup");
-      await this.callback(
+      this.context.terminal_at ??= event.occurred_at;
+      this.context.terminal_status ??= {
         status,
-        Number.isFinite(duration) ? duration : undefined,
-      );
-      if (status === "failed")
-        await this.env.DB.prepare(
-          "UPDATE outbound_requests SET last_error = ? WHERE id = ? AND callback_token = ? AND telnyx_call_id = ? AND status = 'failed'",
-        )
-          .bind(
-            this.context.end_reason,
-            this.context.request_id,
-            this.context.callback_token,
-            this.context.call_id,
-          )
-          .run();
+        duration: Number.isFinite(duration) ? duration : null,
+        finished_at: this.now(),
+        retry_at: this.now(),
+        attempts: 0,
+        delivered: false,
+        failure_detail: status === "failed" ? this.context.end_reason : null,
+      };
+      // Local media is already closed even when D1/Phone status is unavailable.
+      await this.persist();
       await this.recordEvent("hangup_completed", "call-termination", {
         end_reason: this.context.end_reason,
         duration_seconds: Number.isFinite(duration) ? duration : null,
@@ -3303,13 +3402,8 @@ export class VoiceBridge {
           : "unknown",
         outcome: this.context.close_outcome ?? "unspecified",
       });
-      this.context.terminal_at = event.occurred_at;
-      await this.persist();
-      this.ended = true;
-      this.cleanup();
-      // Remote hangup also publishes the latest audit. Status delivery above
-      // remains successful if this optional metadata service is unavailable.
-      await this.bindConversation(true).catch(() => {});
+      const delivered = await this.deliverTerminalStatus().catch(() => false);
+      if (!delivered) return json({ error: "Status delivery pending" }, 503);
     } else if (
       event.event_type === "call.speak.ended" &&
       this.taskSpeechPending() &&

@@ -1,5 +1,6 @@
 import { createHmac, pbkdf2 } from "node:crypto";
 import { promisify } from "node:util";
+import { readBoundedBody } from "../workers/security/read-bounded-body.mjs";
 import { sameSecret } from "../workers/voice/src/security.mjs";
 
 const internal = "https://owner-push.internal";
@@ -7,6 +8,11 @@ const namespaceId = "owner-push:owner-auth";
 const prefix = "/stage-password/";
 const verifierKey = "owner-password/v1";
 const attemptsKey = "owner-password-attempts/v1";
+const sessionsKey = "owner-web-sessions/v1";
+const sessionId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/;
+const sessionKinds = new Set(["iphone", "ipad", "mac", "other"]);
+const maxSessions = 256;
+export const ownerSessionLifetime = 8 * 60 * 60;
 const windowMs = 5 * 60 * 1000;
 const maxAttempts = 12;
 export const minOwnerPasswordLength = 20;
@@ -120,13 +126,24 @@ async function routePasswordInternal(request, storage, env) {
   if (
     typeof env.OWNER_PUSH_STORAGE_KEY !== "string" ||
     env.OWNER_PUSH_STORAGE_KEY.length < 32 ||
-    !["state", "verify", "change"].includes(operation) ||
+    ![
+      "state",
+      "verify",
+      "change",
+      "web-session",
+      "web-sessions",
+      "revoke-web-session",
+    ].includes(operation) ||
     url.search
   )
     return empty(404);
   if (request.method !== (operation === "state" ? "GET" : "POST"))
     return empty(405);
   const bootstrap = proof(env, "password-bootstrap/v1", env.OWNER_PANEL_SECRET);
+  if (operation.includes("web-session"))
+    return env.OWNER_PORTAL_MODE === "production"
+      ? await routeWebSessions(request, operation, storage, bootstrap)
+      : empty(404);
   if (operation === "state") {
     const record = activeRecord(await storage.get(verifierKey), bootstrap);
     return state(record?.revision ?? null);
@@ -173,7 +190,79 @@ async function routePasswordInternal(request, storage, env) {
     const latest = activeRecord(await tx.get(verifierKey), bootstrap);
     if (latest?.revision !== current?.revision) return false;
     await tx.put(verifierKey, record);
+    if (env.OWNER_PORTAL_MODE === "production") await tx.delete(sessionsKey);
     return true;
   });
   return changed ? state(record.revision) : empty(409);
+}
+
+async function routeWebSessions(request, operation, storage, bootstrap) {
+  let input;
+  try {
+    input = JSON.parse(await readBoundedBody(request, 512));
+  } catch {
+    return empty(400);
+  }
+  if (
+    typeof input?.id !== "string" ||
+    !sessionId.test(input.id) ||
+    !(
+      input.revision === null ||
+      (typeof input.revision === "string" && sessionId.test(input.revision))
+    )
+  )
+    return empty(400);
+
+  return storage.transaction(async (tx) => {
+    const record = activeRecord(await tx.get(verifierKey), bootstrap);
+    if (input.revision !== (record?.revision ?? null)) return empty(401);
+    const now = Math.floor(Date.now() / 1000);
+    const inventory = await tx.get(sessionsKey);
+    const rows = (
+      inventory?.bootstrap === bootstrap ? inventory.rows : []
+    ).filter((row) => row.revision === input.revision && row.expires > now);
+    const current = rows.find((row) => row.id === input.id);
+    if (operation === "web-session") {
+      if (
+        !Number.isSafeInteger(input.expires) ||
+        input.expires <= now ||
+        input.expires > now + ownerSessionLifetime ||
+        !sessionKinds.has(input.kind) ||
+        typeof input.register !== "boolean"
+      )
+        return empty(400);
+      if (current)
+        return empty(
+          !current.revoked && current.expires === input.expires ? 204 : 401,
+        );
+      if (!input.register) return empty(401);
+      // Keep revoked rows until their signed cookie expires. Discarding one early
+      // could let an old, still valid cookie register itself again.
+      if (rows.length >= maxSessions) return empty(429);
+      rows.push({
+        id: input.id,
+        kind: input.kind,
+        expires: input.expires,
+        revision: input.revision,
+      });
+      await tx.put(sessionsKey, { bootstrap, rows });
+      return empty(204);
+    }
+    if (!current || current.revoked) return empty(401);
+    if (operation === "web-sessions")
+      return Response.json(
+        rows
+          .filter((row) => !row.revoked)
+          .map(({ id, kind, expires }) => ({ id, kind, expires })),
+        { headers: noStore },
+      );
+    if (typeof input.target !== "string" || !sessionId.test(input.target))
+      return empty(400);
+    const target = rows.find((row) => row.id === input.target);
+    if (target && !target.revoked) {
+      target.revoked = true;
+      await tx.put(sessionsKey, { bootstrap, rows });
+    }
+    return empty(204);
+  });
 }

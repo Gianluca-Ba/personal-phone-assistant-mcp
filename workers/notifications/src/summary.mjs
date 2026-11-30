@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { minimizeCallReport } from "./privacy.mjs";
 import {
   outcomeSources,
   hasAffirmativeStock,
@@ -806,7 +807,7 @@ Only the other party's substantive replies establish an outcome. Ignore greeting
     x = await reviewExtraction(x, extractionSources, row, run);
   }
   const turns = [];
-  if (run) {
+  if (run && options.includeTranscript !== false) {
     const translated = new Array(sources.length);
     let cursor = 0;
     async function translateOne(source) {
@@ -975,20 +976,6 @@ export const escapeHtml = (s) =>
         c
       ],
   );
-const turnLabel = (t) =>
-  [
-    t.speaker,
-    t.delivery === "not_transmitted"
-      ? "Generated text; not transmitted"
-      : t.delivery === "unverified"
-        ? "Generated text; transmission not verified"
-        : null,
-    t.translation_status === "original_only"
-      ? "Original text; translation unavailable"
-      : null,
-  ]
-    .filter(Boolean)
-    .join(" — ");
 /**
  * @param {{ test?: boolean, preparedAt?: string }} [options]
  */
@@ -1020,54 +1007,34 @@ export function renderSummary(raw, options = {}) {
   if (preparationTime)
     dateLines.push(`Preparato per l’invio il ${jst(preparationTime)}`);
   const heading =
-    s.counterpart ||
-    (s.direction === "outbound" ? "Chiamata in uscita" : "Chiamata in entrata");
-  const subjectText = [
+    s.direction === "outbound" ? "Chiamata in uscita" : "Chiamata in entrata";
+  const title = minimizeCallReport(s.title_it, 120) || badge;
+  const narrative = minimizeCallReport(s.summary_it, 1200);
+  const nextAction = minimizeCallReport(s.next_action, 240);
+  const subject = [
     test ? "TEST — Call Summary v2" : null,
     recovered
       ? `Riepilogo recuperato — ${tokyoDate.format(new Date(callTime))}`
       : null,
     heading,
-    s.title_it,
   ]
     .filter(Boolean)
-    .join(" — ")
-    .replace(/[\r\n]/g, " ");
-  // The sender accepts at most 240 UTF-16 units. Keep the prefix and avoid splitting a surrogate pair.
-  const subject =
-    subjectText.length > 240
-      ? subjectText.slice(0, 239).replace(/[\uD800-\uDBFF]$/, "") + "…"
-      : subjectText;
-  const title =
-    s.transcript.availability === "available"
-      ? "Conversation Transcript — English Translation"
-      : "Full transcript unavailable";
-  const subtitle =
-    s.transcript.availability === "partial"
-      ? s.transcript.turns.some((turn) => turn.translation_status)
-        ? "Available conversation excerpts — English translation or original text"
-        : "Available conversation excerpts — English Translation"
-      : s.transcript.availability === "unavailable"
-        ? "No original conversation turns were available. The Italian summary above is not a literal transcript."
-        : "";
+    .join(" — ");
   const textBody = [
     test ? "TEST — Call Summary v2" : "Personal Phone Assistant",
     heading,
     ...dateLines,
     badge,
-    s.title_it,
-    s.summary_it,
-    s.next_action ? `Prossima azione\n${s.next_action}` : null,
     title,
-    subtitle,
-    ...s.transcript.turns.map((t) => `${turnLabel(t)}: ${t.english}`),
+    narrative,
+    nextAction ? `Prossima azione\n${nextAction}` : null,
     `Rif. ${s.call_id.slice(0, 8)}`,
   ]
     .filter(Boolean)
     .join("\n\n");
   const paragraph = (content, style = "") =>
     `<p style="margin:0 0 16px;line-height:1.65;${style}">${esc(content)}</p>`;
-  const html = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head><body style="margin:0;background:#f3f4f6;color:#20252b;font-family:Arial,Helvetica,sans-serif"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#fff;border:1px solid #e4e7eb;border-radius:16px"><tr><td style="padding:28px 24px"><p style="margin:0 0 24px;font-size:12px;letter-spacing:1.5px;color:#56616c">${test ? "TEST — CALL SUMMARY V2" : "PERSONAL PHONE ASSISTANT"}</p><h1 style="font-size:24px;line-height:1.3;margin:0 0 8px">${esc(heading)}</h1>${dateLines.map((line) => paragraph(line, "font-size:13px;color:#56616c")).join("")}<p style="margin:24px 0 12px;font-size:12px;color:#355264">${esc(badge)}</p><h2 style="font-size:21px;line-height:1.35;margin:0 0 12px">${esc(s.title_it)}</h2>${paragraph(s.summary_it)}${s.next_action ? `<div style="border-left:3px solid #355264;padding-left:16px;margin:24px 0"><h2 style="font-size:14px;margin:0 0 8px">Prossima azione</h2>${paragraph(s.next_action)}</div>` : ""}<div lang="en" style="border-top:1px solid #e4e7eb;padding-top:24px;margin-top:28px"><h2 style="font-size:16px;margin:0 0 16px">${esc(title)}</h2>${subtitle ? paragraph(subtitle, "font-size:13px;color:#56616c") : ""}${s.transcript.turns.map((t) => `<div style="margin-bottom:18px"><p style="font-size:11px;font-weight:bold;color:#56616c;margin:0 0 5px">${esc(turnLabel(t))}</p>${paragraph(t.english, "font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere")}</div>`).join("")}</div><p style="border-top:1px solid #e4e7eb;padding-top:20px;margin:24px 0 0;font-size:11px;color:#56616c">Personal Phone Assistant · Rif. ${esc(s.call_id.slice(0, 8))}</p></td></tr></table></td></tr></table></body></html>`;
+  const html = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head><body style="margin:0;background:#f3f4f6;color:#20252b;font-family:Arial,Helvetica,sans-serif"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#fff;border:1px solid #e4e7eb;border-radius:16px"><tr><td style="padding:28px 24px"><p style="margin:0 0 24px;font-size:12px;letter-spacing:1.5px;color:#56616c">${test ? "TEST — CALL SUMMARY V2" : "PERSONAL PHONE ASSISTANT"}</p><h1 style="font-size:24px;line-height:1.3;margin:0 0 8px">${esc(heading)}</h1>${dateLines.map((line) => paragraph(line, "font-size:13px;color:#56616c")).join("")}<p style="margin:24px 0 12px;font-size:12px;color:#355264">${esc(badge)}</p><h2 style="font-size:21px;line-height:1.35;margin:0 0 12px">${esc(title)}</h2>${paragraph(narrative)}${nextAction ? `<div style="border-left:3px solid #355264;padding-left:16px;margin:24px 0"><h2 style="font-size:14px;margin:0 0 8px">Prossima azione</h2>${paragraph(nextAction)}</div>` : ""}<p style="border-top:1px solid #e4e7eb;padding-top:20px;margin:24px 0 0;font-size:11px;color:#56616c">Personal Phone Assistant · Rif. ${esc(s.call_id.slice(0, 8))}</p></td></tr></table></td></tr></table></body></html>`;
   return {
     version: 2,
     call_id: s.call_id,

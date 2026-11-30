@@ -28,6 +28,9 @@ export default {
       "status",
       "rateLimit",
       "expireTestRequest",
+      "runRetentionAlarmForTest",
+      "testRetentionKeys",
+      "seedLegacyCreationForTest",
     ];
     if (!allowed.includes(input.method))
       return new Response("Invalid method", { status: 400 });

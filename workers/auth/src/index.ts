@@ -12,6 +12,7 @@ import {
   OAuthAuthorizationServer,
   OAuthError,
   type AuthRequest,
+  type OAuthHelpers,
 } from "@cloudflare/workers-oauth-provider";
 import { WorkerEntrypoint } from "cloudflare:workers";
 const ISSUER =
@@ -227,6 +228,15 @@ async function readConsentForm(request: Request) {
     reader.releaseLock();
   }
 }
+async function canOfferOfflineAccess(oauth: OAuthHelpers, auth: AuthRequest) {
+  return (
+    !auth.scope.includes("offline_access") &&
+    !!(await oauth.lookupClient(auth.clientId))?.grantTypes?.includes(
+      "refresh_token",
+    )
+  );
+}
+
 async function authorize(request: Request, env: Env) {
   if (
     !env.OWNER_LOGIN_SECRET ||
@@ -264,7 +274,12 @@ async function authorize(request: Request, env: Env) {
     const nonce = consent.handle;
     const client = await oauth.describeConsent(auth);
     return page(
-      consentDocument(client, auth.scope, nonce),
+      consentDocument(
+        client,
+        auth.scope,
+        nonce,
+        await canOfferOfflineAccess(oauth, auth),
+      ),
       consent.headers.get("Set-Cookie")!,
       auth.redirectUri,
     );
@@ -320,11 +335,17 @@ async function authorize(request: Request, env: Env) {
       );
     throw error;
   }
+  const authorizedScope = [...approved.request.scope];
+  if (
+    form.get("allow_offline") === "yes" &&
+    (await canOfferOfflineAccess(oauth, approved.request))
+  )
+    authorizedScope.push("offline_access");
   const result = await oauth.completeAuthorization({
     request: approved.request,
     userId: "owner",
     metadata: {},
-    scope: approved.request.scope,
+    scope: authorizedScope,
     props: {
       userId: "owner",
       version: env.OWNER_TOKEN_VERSION,

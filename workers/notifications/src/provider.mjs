@@ -1,4 +1,5 @@
 import { buildSummary, infer, renderSummary } from "./summary.mjs";
+import { minimizeCallReport } from "./privacy.mjs";
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const noTranscript = { messages: [], complete: false };
@@ -67,11 +68,28 @@ export async function sendSummaryEmail(env, payload, fetcher = fetch) {
   )
     throw failure("InvalidScriptEndpoint");
 
+  const { call_id, created_at } = payload;
+  const mail =
+    payload.version === 2
+      ? {
+          version: 2,
+          call_id,
+          created_at,
+          idempotency_key: payload.idempotency_key,
+          subject: payload.subject,
+          text: payload.text,
+          html: payload.html,
+        }
+      : {
+          call_id,
+          created_at,
+          summary: "È disponibile un nuovo riepilogo nel pannello privato.",
+        };
   const signal = AbortSignal.timeout(12000);
   let response = await fetcher(endpoint.href, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...payload, token: env.NOTIFICATION_SECRET }),
+    body: JSON.stringify({ ...mail, token: env.NOTIFICATION_SECRET }),
     redirect: "manual",
     signal,
   });
@@ -282,6 +300,7 @@ export async function prepareNotification(env, selected, options = {}) {
       complete: conversation.complete,
       voiceEvidence,
       persistedReport,
+      includeTranscript: false,
       infer: (system, input) => {
         if (Date.now() > deadline) throw failure("SummaryProcessingDeadline");
         if (inferenceRequests >= maxSummaryInferences)
@@ -293,7 +312,12 @@ export async function prepareNotification(env, selected, options = {}) {
       },
     },
   );
-  summary.title_it = summary.title_it.replace(/\s+/g, " ").trim();
+  summary.title_it =
+    minimizeCallReport(summary.title_it, 120) || "Esito della chiamata";
+  summary.summary_it =
+    minimizeCallReport(summary.summary_it, 3000) ||
+    "Riepilogo non disponibile.";
+  summary.next_action = minimizeCallReport(summary.next_action, 240) || null;
   const message = renderSummary(summary, {
     preparedAt: new Date().toISOString(),
   });

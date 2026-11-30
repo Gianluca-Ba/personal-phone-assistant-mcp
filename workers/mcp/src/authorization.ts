@@ -91,9 +91,19 @@ export function scopeChallenge(
   scopes: string[],
   id?: string | number,
 ) {
+  // Preserve already-consented resource scopes for clients that replace their
+  // scope list on reauthorization. Refresh belongs to the authorization server.
+  const scopesToRequest = [
+    ...new Set([
+      ...scopes,
+      ...auth.scope.filter((scope) =>
+        ["calls:read", "calls:write", "calls:execute"].includes(scope),
+      ),
+    ]),
+  ];
   const challenge = insufficientScope(
     auth,
-    scopes,
+    scopesToRequest,
     "Additional OAuth permissions required for this operation",
   );
   if (id === undefined) return challenge;
