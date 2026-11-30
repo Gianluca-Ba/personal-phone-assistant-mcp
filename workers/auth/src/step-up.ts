@@ -41,14 +41,10 @@ export async function stepUpKey(
   userId: string,
   clientId: string,
   resource: string,
-  consentSession?: string,
+  consentSession: string,
 ) {
   const value = new TextEncoder().encode(
-    JSON.stringify(
-      consentSession
-        ? [userId, clientId, resource, consentSession]
-        : [userId, clientId, resource],
-    ),
+    JSON.stringify([userId, clientId, resource, consentSession]),
   );
   const digest = await crypto.subtle.digest("SHA-256", value);
   return Array.from(new Uint8Array(digest), (b) =>

@@ -8,6 +8,7 @@ import { OAuthStepUpState, stepUpKey } from "./step-up";
 export { OAuthStepUpState } from "./step-up";
 import {
   AuthorizationError,
+  GrantType,
   OAuthAuthorizationServer,
   OAuthError,
   type AuthRequest,
@@ -17,6 +18,10 @@ const ISSUER =
   "https://personal-phone-assistant-auth.barsaglini-gianluca.workers.dev";
 const RESOURCE =
   "https://personal-phone-assistant-mcp.barsaglini-gianluca.workers.dev/mcp";
+const REGISTRATION_ENDPOINT = "/oauth/register";
+const CONSENT_FORM_LIMIT = 4096;
+const REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60;
+const EXECUTION_REFRESH_TOKEN_TTL = 24 * 60 * 60;
 interface Env {
   OAUTH_KV: KVNamespace;
   OWNER_LOGIN_SECRET: string;
@@ -56,17 +61,22 @@ const grantFailureReasons = new Map<string, ReadonlySet<string>>([
   ],
   [
     "token-exchange-callback",
-    new Set(["scope_step_up_required", "owner_version_changed"]),
+    new Set([
+      "scope_step_up_required",
+      "owner_version_changed",
+      "offline_access_required",
+    ]),
   ],
 ]);
+const legacyConsentSession = (grantId: string) => `grant:${grantId}`;
 const provider = new OAuthAuthorizationServer<Env>({
   issuer: ISSUER,
   resources: [RESOURCE],
   scopesSupported: scopes,
   clientIdMetadataDocumentEnabled: true,
-  clientRegistrationEndpoint: "/oauth/register",
+  clientRegistrationEndpoint: REGISTRATION_ENDPOINT,
   accessTokenTTL: 300,
-  refreshTokenTTL: 2592000,
+  refreshTokenTTL: 0,
   onError({ code, status, internal }) {
     if (code !== "invalid_grant" || status !== 400) return;
     const { category, reason } = internal;
@@ -95,12 +105,31 @@ const provider = new OAuthAuthorizationServer<Env>({
         },
       });
     }
-    if (options.grantType !== "refresh_token") return;
+    const offlineAccess = options.scope.includes("offline_access");
+    if (options.grantType === GrantType.AUTHORIZATION_CODE)
+      return {
+        refreshTokenTTL: !offlineAccess
+          ? 0
+          : options.scope.includes("calls:execute")
+            ? EXECUTION_REFRESH_TOKEN_TTL
+            : REFRESH_TOKEN_TTL,
+      };
+    if (options.grantType !== GrantType.REFRESH_TOKEN) return;
+    if (!offlineAccess) {
+      // The provider revokes only this authorization grant on invalid_grant.
+      throw new OAuthError("invalid_grant", {
+        description: "Offline access was not authorized. Reconnect the app.",
+        internal: {
+          category: "token-exchange-callback",
+          reason: "offline_access_required",
+        },
+      });
+    }
     const key = await stepUpKey(
       options.userId,
       options.clientId,
       options.resource,
-      options.props?.consentSession,
+      options.props?.consentSession || legacyConsentSession(options.grantId),
     );
     const state = options.env.OAUTH_STEP_UP.get(
       options.env.OAUTH_STEP_UP.idFromName(key),
@@ -175,6 +204,29 @@ function consentError(
     status,
   );
 }
+async function readConsentForm(request: Request) {
+  if (Number(request.headers.get("Content-Length")) > CONSENT_FORM_LIMIT)
+    return null;
+  const reader = request.body?.getReader();
+  if (!reader) return new URLSearchParams();
+  const decoder = new TextDecoder();
+  let body = "";
+  let size = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) return new URLSearchParams(body + decoder.decode());
+      size += part.value.byteLength;
+      if (size > CONSENT_FORM_LIMIT) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      body += decoder.decode(part.value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 async function authorize(request: Request, env: Env) {
   if (
     !env.OWNER_LOGIN_SECRET ||
@@ -234,21 +286,21 @@ async function authorize(request: Request, env: Env) {
       "Troppi tentativi. Attendi un minuto e riprova.",
       429,
     );
-  if (Number(request.headers.get("Content-Length") ?? 0) > 4096)
+  const contentType = request.headers.get("Content-Type")?.split(";", 1)[0];
+  if (contentType?.trim().toLowerCase() !== "application/x-www-form-urlencoded")
+    return consentError(
+      request,
+      "Il formato della richiesta non è valido. Riparti dall’app.",
+      415,
+    );
+  const form = await readConsentForm(request);
+  if (!form)
     return consentError(
       request,
       "La richiesta è troppo grande. Riparti dall’app.",
       413,
     );
-  const body = await request.text();
-  if (body.length > 4096)
-    return consentError(
-      request,
-      "La richiesta è troppo grande. Riparti dall’app.",
-      413,
-    );
-  const form = new URLSearchParams(body),
-    nonce = form.get("nonce") ?? "";
+  const nonce = form.get("nonce") ?? "";
   if (!(await equal(form.get("secret") ?? "", env.OWNER_LOGIN_SECRET)))
     return consentError(
       request,
@@ -291,7 +343,8 @@ async function authorize(request: Request, env: Env) {
 export class AuthServer extends WorkerEntrypoint<Env> {
   async fetch(request: Request) {
     try {
-      const path = new URL(request.url).pathname;
+      const url = new URL(request.url);
+      const path = url.pathname;
       if (
         path === "/consent/appearance.css" ||
         path === "/consent/interaction.js"
@@ -311,6 +364,29 @@ export class AuthServer extends WorkerEntrypoint<Env> {
       }
       if (path === "/confirm")
         return new Response("Web approval removed", { status: 410 });
+      if (
+        url.origin === ISSUER &&
+        path === REGISTRATION_ENDPOINT &&
+        request.method === "POST"
+      ) {
+        // Separate the registration budget from login attempts.
+        const limited = await this.env.LOGIN_LIMITER.limit({
+          key: `registration:${request.headers.get("CF-Connecting-IP") ?? "unknown"}`,
+        });
+        if (!limited.success)
+          return Response.json(
+            { error: "temporarily_unavailable" },
+            {
+              status: 429,
+              headers: {
+                "Retry-After": "60",
+                "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "Retry-After",
+              },
+            },
+          );
+      }
       return path === "/authorize"
         ? await authorize(request, this.env)
         : await provider.fetch(request, this.env, this.ctx);
@@ -325,12 +401,12 @@ export class AuthServer extends WorkerEntrypoint<Env> {
     }
   }
   async requireScopeUpgrade(resource: string, token: string, scopes: string[]) {
+    if (resource !== RESOURCE) throw new Error("INVALID_STEP_UP_IDENTITY");
     const validated = await provider.validateToken(resource, token, this.env);
     if (
       !validated ||
       validated.userId !== "owner" ||
-      validated.props?.version !== this.env.OWNER_TOKEN_VERSION ||
-      resource !== RESOURCE
+      validated.props?.version !== this.env.OWNER_TOKEN_VERSION
     )
       throw new Error("INVALID_STEP_UP_IDENTITY");
     if (
@@ -341,11 +417,19 @@ export class AuthServer extends WorkerEntrypoint<Env> {
     )
       throw new Error("INVALID_STEP_UP_SCOPES");
     if (scopes.every((s) => validated.scope.includes(s))) return;
+    let consentSession = validated.props?.consentSession;
+    if (!consentSession) {
+      // Older grants lack a consent id. Use the verified grant identity
+      // rather than letting every retained session share one step-up marker.
+      const legacy = await provider.getOAuthApi(this.env).unwrapToken(token);
+      if (!legacy) throw new Error("INVALID_STEP_UP_IDENTITY");
+      consentSession = legacyConsentSession(legacy.grantId);
+    }
     const key = await stepUpKey(
       validated.userId,
       validated.clientId,
       resource,
-      validated.props?.consentSession,
+      consentSession,
     );
     await this.env.OAUTH_STEP_UP.get(
       this.env.OAUTH_STEP_UP.idFromName(key),

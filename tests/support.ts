@@ -12,6 +12,7 @@ export async function login(
     "https://personal-phone-assistant-auth.barsaglini-gianluca.workers.dev";
   const resource =
     "https://personal-phone-assistant-mcp.barsaglini-gianluca.workers.dev/mcp";
+  const address = `192.0.2.${++authorizationSequence}`;
   const redirect = options.redirectUri ?? "https://client.example/callback";
   const meta = await (
     await auth.fetch(issuer + "/.well-known/oauth-authorization-server")
@@ -21,7 +22,10 @@ export async function login(
     : await (
         await auth.fetch(meta.registration_endpoint, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": address,
+          },
           body: JSON.stringify({
             redirect_uris: [redirect],
             token_endpoint_auth_method: "none",
@@ -55,7 +59,7 @@ export async function login(
     method: "POST",
     redirect: "manual",
     headers: {
-      "CF-Connecting-IP": `192.0.2.${++authorizationSequence}`,
+      "CF-Connecting-IP": address,
       Origin: issuer,
       Cookie: consent.headers.get("set-cookie")!.split(";")[0],
       "Content-Type": "application/x-www-form-urlencoded",
