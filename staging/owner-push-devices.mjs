@@ -45,7 +45,7 @@ button{border:1px solid #a03735;background:transparent;color:#8a2b29;border-radi
   );
 }
 
-function renderDevices({ devices, limit }, removed) {
+function renderDevices({ devices, limit }, removed, production) {
   const outcome = removed ? '<p role="status">Dispositivo rimosso.</p>' : "";
   const rows = devices
     .filter((device) => deviceId.test(device?.id ?? ""))
@@ -65,7 +65,9 @@ function renderDevices({ devices, limit }, removed) {
     outcome +
       (rows.length
         ? `<p>${rows.length} di ${Number(limit)} dispositivi collegati. Rimuovendo un dispositivo interrompi gli avvisi su quel dispositivo.</p><ul>${rows.join("")}</ul>`
-        : "<p>Nessun dispositivo collegato. Attiva gli avvisi dalla home sul dispositivo che vuoi collegare.</p>"),
+        : production
+          ? "<p>Nessun dispositivo collegato. Gli avvisi push sono in attesa del collaudo.</p>"
+          : "<p>Nessun dispositivo collegato. Attiva gli avvisi dalla home sul dispositivo che vuoi collegare.</p>"),
   );
 }
 
@@ -91,17 +93,30 @@ async function readDeviceId(request) {
 }
 
 export async function routeStageDevices(request, env) {
+  if (
+    env.OWNER_CLARIFICATION_MODE !== "staging" ||
+    env.OWNER_PUSH_MODE !== "staging"
+  )
+    return null;
+  return routeDevices(request, env, false);
+}
+
+// The production portal authenticates the request before invoking this route.
+export async function routeProductionDevices(request, env) {
+  if (env.OWNER_PORTAL_MODE !== "production") return null;
+  return routeDevices(request, env, true);
+}
+
+async function routeDevices(request, env, production) {
   const url = new URL(request.url);
   if (url.pathname !== path) return null;
   if (
     url.origin !== env.OWNER_PANEL_ORIGIN ||
     url.protocol !== "https:" ||
-    env.OWNER_CLARIFICATION_MODE !== "staging" ||
-    env.OWNER_PUSH_MODE !== "staging" ||
     !env.OWNER_PUSH_REGISTRY
   )
     return new Response(null, { status: 404, headers });
-  if (!ownerAuthorized(request, env))
+  if (!production && !ownerAuthorized(request, env))
     return devicePage("<p>Accedi per gestire i dispositivi.</p>", 401);
   if (!["GET", "POST"].includes(request.method))
     return new Response(null, {
@@ -118,6 +133,7 @@ export async function routeStageDevices(request, env) {
       return renderDevices(
         await result.json(),
         url.searchParams.get("removed") === "1",
+        production,
       );
     }
     if (

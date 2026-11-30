@@ -18,6 +18,7 @@ const privateServices = new Set([
 const callPath =
   /^\/owner\/calls\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const cookieName = "__Host-ppa-owner-stage";
+const productionCookieName = "__Host-ppa-owner";
 const lifetime = 8 * 60 * 60;
 const privateHeaders = {
   "Cache-Control": "no-store",
@@ -41,7 +42,7 @@ function redirect(path, extra = {}) {
   });
 }
 
-function page(title, content, status) {
+function page(title, content, status, production = false) {
   return new Response(
     `<!doctype html><html lang="it"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -54,7 +55,7 @@ label{display:block;font-weight:600;margin-top:1.1rem}
 input,button{box-sizing:border-box;width:100%;font:inherit;min-height:48px;margin:.35rem 0;padding:.65rem .8rem;border-radius:.5rem}
 input{border:1px solid #728b84;color:inherit;background:white}button{border:0;color:white;background:#0a5b52;font-weight:700;cursor:pointer}
 a{color:#0a5b52} [role=alert]{color:#902919} :focus-visible{outline:3px solid #a85c1b;outline-offset:2px}
-</style></head><body><main><p>Assistente telefonico · Staging</p><h1>${title}</h1>${content}</main></body></html>`,
+</style></head><body><main><p>Assistente telefonico${production ? "" : " · Staging"}</p><h1>${title}</h1>${content}</main></body></html>`,
     {
       status,
       headers: {
@@ -73,7 +74,7 @@ export function stageMissingPage(status = 404) {
   return page(title, `<p><a href="${home}">Torna agli avvisi</a></p>`, status);
 }
 
-function loginForm(target, status = 200) {
+function loginForm(target, status = 200, production = false) {
   const message = {
     401: "Password non valida. Riprova.",
     429: "Troppi tentativi. Riprova tra qualche minuto.",
@@ -85,14 +86,15 @@ function loginForm(target, status = 200) {
 <form method="post" action="${access}">
 <input type="hidden" name="next" value="${target}">
 <input type="hidden" name="username" value="owner" autocomplete="username">
-<label for="password">Password di staging</label>
+<label for="password">${production ? "Password del pannello" : "Password di staging"}</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256">
 <button type="submit">Accedi</button></form>`,
     status,
+    production,
   );
 }
 
-function passwordForm(status = 200) {
+function passwordForm(status = 200, production = false) {
   const message = {
     400: "Scegli una password diversa di almeno 20 caratteri e ripetila nel campo di conferma.",
     401: "La password attuale non è corretta.",
@@ -115,10 +117,11 @@ function passwordForm(status = 200) {
 <button type="submit">Aggiorna password</button></form>
 <p><a href="${home}">Torna alla home</a></p>`,
     status,
+    production,
   );
 }
 
-function signature(env, data, revision) {
+function signature(env, data, revision, production) {
   const signingKey = revision
     ? env.OWNER_PUSH_STORAGE_KEY
     : env.OWNER_PANEL_SECRET;
@@ -127,20 +130,25 @@ function signature(env, data, revision) {
     : "owner-session/v1";
   return createHmac("sha256", signingKey)
     .update(
-      "ppa/staging/" + purpose + "\n" + env.OWNER_PANEL_ORIGIN + "\n" + data,
+      (production ? "ppa/production/" : "ppa/staging/") +
+        purpose +
+        "\n" +
+        env.OWNER_PANEL_ORIGIN +
+        "\n" +
+        data,
     )
     .digest("base64url");
 }
 
-function presentedCookie(request) {
+function presentedCookie(request, production) {
   const header = request.headers.get("Cookie") ?? "";
-  const prefix = cookieName + "=";
+  const prefix = (production ? productionCookieName : cookieName) + "=";
   const cookies = header.split(";").map((part) => part.trim());
   const matches = cookies.filter((part) => part.startsWith(prefix));
   return matches.length === 1 ? matches[0].slice(prefix.length) : null;
 }
 
-function hasSession(token, env, revision) {
+function hasSession(token, env, revision, production) {
   const parsed = /^(\d{1,12})\.([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/.exec(
     token,
   );
@@ -150,7 +158,7 @@ function hasSession(token, env, revision) {
   return (
     Number(expires) > second &&
     Number(expires) <= second + lifetime &&
-    sameSecret(mac, signature(env, expires + "." + id, revision))
+    sameSecret(mac, signature(env, expires + "." + id, revision, production))
   );
 }
 
@@ -215,21 +223,23 @@ async function credentialResponse(env, operation, data) {
   return { status: 503 };
 }
 
-function sessionCookie(env, revision) {
+function sessionCookie(env, revision, production) {
   const payload =
     Math.floor(Date.now() / 1000) + lifetime + "." + crypto.randomUUID();
-  return `${cookieName}=${payload}.${signature(env, payload, revision)}; Max-Age=${lifetime}; Path=/; HttpOnly; Secure; SameSite=Strict`;
+  const name = production ? productionCookieName : cookieName;
+  return `${name}=${payload}.${signature(env, payload, revision, production)}; Max-Age=${lifetime}; Path=/; HttpOnly; Secure; SameSite=Strict`;
 }
 
-async function signIn(request, url, env) {
+async function signIn(request, url, env, production) {
   if (request.method === "GET")
-    return loginForm(returnTo(url.searchParams.get("next")));
+    return loginForm(returnTo(url.searchParams.get("next")), 200, production);
   if (request.method !== "POST") return methodNotAllowed();
   if (!validFormPost(request, url))
     return page(
       "Accesso da riprovare",
       `<p><a href="${access}">Apri il modulo di accesso</a></p>`,
       403,
+      production,
     );
   const form = await readForm(request);
   const target = returnTo(form?.get("next"));
@@ -239,22 +249,26 @@ async function signIn(request, url, env) {
     form.get("username") !== "owner" ||
     !form.get("password")
   )
-    return loginForm(target, 401);
+    return loginForm(target, 401, production);
   const auth = await credentialResponse(env, "verify", {
     password: form.get("password"),
     source: source(request),
   });
   if (auth.status !== 200)
-    return loginForm(target, auth.status === 400 ? 401 : auth.status);
+    return loginForm(
+      target,
+      auth.status === 400 ? 401 : auth.status,
+      production,
+    );
   return redirect(target, {
-    "Set-Cookie": sessionCookie(env, auth.revision),
+    "Set-Cookie": sessionCookie(env, auth.revision, production),
   });
 }
 
-async function changePassword(request, url, env) {
-  if (request.method === "GET") return passwordForm();
+async function changePassword(request, url, env, production) {
+  if (request.method === "GET") return passwordForm(200, production);
   if (request.method !== "POST") return methodNotAllowed();
-  if (!validFormPost(request, url)) return passwordForm(403);
+  if (!validFormPost(request, url)) return passwordForm(403, production);
   const form = await readForm(request);
   const currentPassword = form?.get("currentPassword");
   const newPassword = form?.get("newPassword");
@@ -264,29 +278,34 @@ async function changePassword(request, url, env) {
     !newPassword ||
     newPassword !== form.get("confirmPassword")
   )
-    return passwordForm(400);
+    return passwordForm(400, production);
   const changed = await credentialResponse(env, "change", {
     password: currentPassword,
     newPassword,
     source: source(request),
   });
-  if (changed.status !== 200) return passwordForm(changed.status);
+  if (changed.status !== 200) return passwordForm(changed.status, production);
 
   // Close authenticated monitor streams opened under the previous credential.
-  try {
-    const ns = env.OWNER_PUSH_REGISTRY;
-    await ns
-      .get(ns.idFromName("owner-push:monitor"))
-      .fetch("https://owner-push.internal/monitor/reset-streams", {
-        method: "POST",
-      });
-  } catch {}
+  if (!production)
+    try {
+      const ns = env.OWNER_PUSH_REGISTRY;
+      await ns
+        .get(ns.idFromName("owner-push:monitor"))
+        .fetch("https://owner-push.internal/monitor/reset-streams", {
+          method: "POST",
+        });
+    } catch {}
   const done = page(
     "Password aggiornata",
     `<p>Usa la nuova password al prossimo accesso dagli altri dispositivi.</p><p><a href="${home}">Torna alla home</a></p>`,
     200,
+    production,
   );
-  done.headers.set("Set-Cookie", sessionCookie(env, changed.revision));
+  done.headers.set(
+    "Set-Cookie",
+    sessionCookie(env, changed.revision, production),
+  );
   return done;
 }
 
@@ -295,21 +314,41 @@ async function changePassword(request, url, env) {
 export async function stageOwnerAccess(request, url, env) {
   if (url.protocol !== "https:" || !ownerPanelEnabled(env))
     return stageMissingPage();
+  return ownerAccess(request, url, env, false);
+}
+
+export async function productionOwnerAccess(request, url, env) {
+  if (
+    url.protocol !== "https:" ||
+    url.origin !== env.OWNER_PANEL_ORIGIN ||
+    env.OWNER_PORTAL_MODE !== "production" ||
+    !env.OWNER_PUSH_REGISTRY ||
+    !/^[A-Za-z0-9_-]{43,128}$/.test(env.OWNER_PUSH_STORAGE_KEY ?? "") ||
+    !/^[A-Za-z0-9_-]{43,128}$/.test(env.OWNER_PANEL_SECRET ?? "") ||
+    env.OWNER_PANEL_SECRET === env.OWNER_PUSH_STORAGE_KEY
+  )
+    return page("Pannello non disponibile", "", 503, true);
+  return ownerAccess(request, url, env, true);
+}
+
+async function ownerAccess(request, url, env, production) {
   const path = url.pathname;
   if (path === "/" && request.method === "GET") return redirect(home);
-  if (path === access) return signIn(request, url, env);
+  if (path === access) return signIn(request, url, env, production);
   const pageRoute = privatePage(path);
   if (
     !pageRoute &&
     !path.startsWith(home + "push/") &&
-    !privateServices.has(path)
+    !privateServices.has(path) &&
+    !(production && path === home + "status")
   )
     return request;
-  const token = presentedCookie(request);
+  const token = presentedCookie(request, production);
   const session = token && (await credentialResponse(env, "state"));
   let authenticated =
-    session?.status === 200 && hasSession(token, env, session.revision);
-  const password = !authenticated && readBasicPassword(request);
+    session?.status === 200 &&
+    hasSession(token, env, session.revision, production);
+  const password = !production && !authenticated && readBasicPassword(request);
   if (password) {
     const result = await credentialResponse(env, "verify", {
       password,
@@ -329,12 +368,15 @@ export async function stageOwnerAccess(request, url, env) {
       headers: privateHeaders,
     });
   }
-  if (path === passwordPath) return changePassword(request, url, env);
+  if (path === passwordPath)
+    return changePassword(request, url, env, production);
   const headers = new Headers(request.headers);
   headers.delete("Cookie");
-  headers.set(
-    "Authorization",
-    "Basic " + btoa("owner:" + env.OWNER_PANEL_SECRET),
-  );
+  if (production) headers.delete("Authorization");
+  else
+    headers.set(
+      "Authorization",
+      "Basic " + btoa("owner:" + env.OWNER_PANEL_SECRET),
+    );
   return new Request(request, { headers });
 }

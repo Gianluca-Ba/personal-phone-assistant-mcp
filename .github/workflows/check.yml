@@ -14,6 +14,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: node scripts/offline-owner-autonomy.mjs
       - run: node scripts/verify-owner-push-staging.mjs --local
       - run: npm run test:phone-voice
       - run: npm run test:voice-edge
@@ -22,4 +23,5 @@ jobs:
       - run: npm run test:voice-pickup
       - run: npm run test:voice-handoff
       - run: npm run build
+      - run: npx wrangler deploy --dry-run --config workers/owner/wrangler.jsonc
       - run: npm audit --omit=dev

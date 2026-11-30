@@ -5,6 +5,7 @@ import {
   OwnerClarification,
   ownerPanelEnabled,
 } from "./owner-clarification.mjs";
+import { ownerAutonomyInstructions } from "./owner-autonomy.mjs";
 import { dtmfTuning, progressEvidence, menuText } from "./ivr-progress.mjs";
 import { fetchSocketUpgrade } from "./upgrade.mjs";
 import {
@@ -2307,7 +2308,10 @@ export class VoiceBridge {
                 : null,
             )
           : null;
-      if (offered) this.context.appointment_offer = offered;
+      if (offered) {
+        this.context.appointment_offer = offered;
+        this.context.appointment_offer_at = this.now();
+      }
       const latestRequest = this.context.latest_task_request;
       if (
         afterTaskPlayback &&
@@ -2426,7 +2430,10 @@ export class VoiceBridge {
                   routingPolicy: this.context.routing_policy,
                 }) +
                 (this.ownerClarification
-                  ? "\n" + clarificationInstructions
+                  ? "\n" +
+                    (this.env.OWNER_DECISION_POLICY === "selective"
+                      ? ownerAutonomyInstructions
+                      : clarificationInstructions)
                   : ""),
               outbound_request_id: this.context.request_id,
             },

@@ -1,4 +1,8 @@
 import { queueOwnerPush } from "./owner-push-dispatch.mjs";
+import {
+  continueWithoutOwner,
+  ownerDecisionNeeded,
+} from "./owner-autonomy.mjs";
 import { SOFT_CLOSE_AFTER_MS } from "./contract.mjs";
 import {
   bookingDecision,
@@ -216,17 +220,16 @@ export class OwnerClarification {
     if (!this.pending)
       return ["expired", "provider_closed"].includes(q.status) ? 410 : 409;
     if (withNotice && q.waitRequested) return 200;
+    const deadline = q.typingExtended
+      ? q.deadline
+      : Math.min(now + OWNER_TYPING_DECISION_MS, this.typingLimit);
+    if (withNotice && deadline - now < WAIT_NOTICE_MIN_MS) return 410;
     if (!q.typingExtended) {
-      const deadline = Math.min(
-        now + OWNER_TYPING_DECISION_MS,
-        this.typingLimit,
-      );
       if (deadline <= q.deadline) return 410;
       q.deadline = deadline;
       q.typingExtended = true;
       this.armDecisionTimer(now);
     }
-    if (withNotice && q.deadline - now < WAIT_NOTICE_MIN_MS) return 410;
     if (withNotice) q.waitRequested = true;
     return 200;
   }
@@ -278,7 +281,12 @@ export async function handleClarificationTool(bridge, item, args) {
 
   // The same function call can be replayed by the provider. Only its original
   // waiter may produce a response; later commands cannot supersede the owner.
-  if (gate.ended || gate.toolCallId === item.call_id) return true;
+  if (
+    gate.ended ||
+    gate.toolCallId === item.call_id ||
+    gate.autonomousToolCallId === item.call_id
+  )
+    return true;
   let output = { ok: false, reason: "OWNER_DECISION_UNAVAILABLE" };
   if (
     isQuestion &&
@@ -290,54 +298,62 @@ export async function handleClarificationTool(bridge, item, args) {
     !bridge.controller?.closing &&
     bridge.context?.request_id
   ) {
-    const result = gate.begin(
-      bridge.context.request_id,
-      args,
-      bridge.context.answered_at,
-      bridge.env?.OWNER_PUSH_DEMO === "synthetic",
-    );
-    if (gate.insufficientTime) {
-      gate.toolCallId = item.call_id;
-      bridge.requestControlledStop(gate.stopReason);
-    }
-    if (result) {
-      gate.toolCallId = item.call_id;
-      bridge.suppressCurrentResponse("owner_clarification");
-      queueOwnerPush(bridge);
-      const {
-        status: decision,
-        customQuestion = null,
-        bookingOutput,
-      } = await result;
-      if (
-        gate.ended ||
-        bridge.ended ||
-        bridge.failing ||
-        decision === "ended" ||
-        bridge.context.terminal_at ||
-        bridge.context.close_dispatched ||
-        bridge.controller?.recipientTerminal
-      )
-        return true;
-      if (decision === "clarify") {
-        bridge.silence.activity();
-        output =
-          bookingOutput ??
-          (customQuestion === null
-            ? {
-                ok: true,
-                reason: "OWNER_REQUESTED_CLARIFICATION",
-                instruction: gate.question.instruction,
-              }
-            : {
-                ok: true,
-                reason: "OWNER_REQUESTED_CUSTOM_CLARIFICATION",
-                instruction: CUSTOM_QUESTION_INSTRUCTION,
-                question: customQuestion,
-              });
-      } else {
+    if (
+      bridge.env?.OWNER_DECISION_POLICY === "selective" &&
+      !ownerDecisionNeeded(bridge, args?.reason)
+    ) {
+      gate.autonomousToolCallId = item.call_id;
+      output = continueWithoutOwner;
+    } else {
+      const result = gate.begin(
+        bridge.context.request_id,
+        args,
+        bridge.context.answered_at,
+        bridge.env?.OWNER_PUSH_DEMO === "synthetic",
+      );
+      if (gate.insufficientTime) {
+        gate.toolCallId = item.call_id;
         bridge.requestControlledStop(gate.stopReason);
-        if (decision === "provider_closed") return true;
+      }
+      if (result) {
+        gate.toolCallId = item.call_id;
+        bridge.suppressCurrentResponse("owner_clarification");
+        queueOwnerPush(bridge);
+        const {
+          status: decision,
+          customQuestion = null,
+          bookingOutput,
+        } = await result;
+        if (
+          gate.ended ||
+          bridge.ended ||
+          bridge.failing ||
+          decision === "ended" ||
+          bridge.context.terminal_at ||
+          bridge.context.close_dispatched ||
+          bridge.controller?.recipientTerminal
+        )
+          return true;
+        if (decision === "clarify") {
+          bridge.silence.activity();
+          output =
+            bookingOutput ??
+            (customQuestion === null
+              ? {
+                  ok: true,
+                  reason: "OWNER_REQUESTED_CLARIFICATION",
+                  instruction: gate.question.instruction,
+                }
+              : {
+                  ok: true,
+                  reason: "OWNER_REQUESTED_CUSTOM_CLARIFICATION",
+                  instruction: CUSTOM_QUESTION_INSTRUCTION,
+                  question: customQuestion,
+                });
+        } else {
+          bridge.requestControlledStop(gate.stopReason);
+          if (decision === "provider_closed") return true;
+        }
       }
     }
   }

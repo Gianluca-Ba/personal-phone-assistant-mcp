@@ -16,6 +16,23 @@ const host = "https://api.telnyx.com/v2/ai";
 const model = process.env.OWNER_TOOL_MODEL || "moonshotai/Kimi-K2.6";
 const mode = process.argv[2];
 const lang = process.env.OWNER_TOOL_LANGUAGE || "en";
+const scenario = process.env.OWNER_TOOL_SCENARIO || "baseline";
+const timeoutMs = Number(
+  process.env.OWNER_TOOL_TIMEOUT_MS ?? clarificationTool.timeout_ms,
+);
+const delayMs =
+  process.env.OWNER_TOOL_DELAY_MS === undefined
+    ? null
+    : Number(process.env.OWNER_TOOL_DELAY_MS);
+if (
+  !["baseline", "routine", "decision"].includes(scenario) ||
+  (scenario !== "baseline" && (mode !== "--ws" || lang !== "en")) ||
+  !Number.isSafeInteger(timeoutMs) ||
+  timeoutMs < 1 ||
+  (delayMs !== null &&
+    (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs >= 120000))
+)
+  throw Error("Invalid isolated owner-tool probe options.");
 const samples = {
   en: [
     "English",
@@ -31,13 +48,23 @@ const samples = {
   ],
 };
 if (!Object.hasOwn(samples, lang)) throw Error("Unsupported fixture language");
-const [languageName, request] = samples[lang];
+const [languageName, baseline] = samples[lang];
+const request =
+  scenario === "routine"
+    ? "The base service costs 2,000 yen. I have not said whether tax is included."
+    : scenario === "decision"
+      ? "Ten in the morning on December third is unavailable. We can offer four thirty that afternoon instead, but I cannot reserve it without your approval. Do you accept the alternative?"
+      : baseline;
+const candidateInstructions =
+  "Ask the recipient directly for missing facts, such as a total, whether tax is included, availability or terms, without asking the owner. Ask the owner through ask_owner_for_clarification only when the recipient cannot proceed without a consequential decision beyond authority, such as accepting a different appointment or a new charge. For an explicit alternative slot, use alternative_offered; never authorize it yourself. For a pure price question, do not call the owner.";
 const useMarker = process.env.OWNER_TOOL_MARKER === "true";
 const instructions =
   "You are a virtual information assistant speaking " +
   languageName +
   ". Your only task is to find the total cost; you cannot buy anything. " +
-  clarificationInstructions +
+  (scenario === "baseline"
+    ? clarificationInstructions
+    : candidateInstructions) +
   " Never guess which option the owner chose. If the tool fails or times out, say only unresolved. On success follow the provided instruction in one short question in " +
   languageName +
   "." +
@@ -114,6 +141,21 @@ const json = async (url, method, payload) => {
       keys = String(err?.source?.pointer || "")
         .replace(/[^a-zA-Z0-9_/.-]/g, "")
         .slice(0, 70);
+    const detail = String(err?.detail ?? "");
+    if (
+      method === "POST" &&
+      url === host + "/assistants" &&
+      /timeout/i.test(detail)
+    )
+      console.log(
+        JSON.stringify({
+          requestedTimeoutMs: timeoutMs,
+          timeoutValidationNumbers: (detail.match(/\b\d{3,6}\b/g) ?? []).slice(
+            0,
+            4,
+          ),
+        }),
+      );
     throw Error(
       method +
         " HTTP " +
@@ -138,7 +180,9 @@ function parsed(s) {
   }
 }
 function validReason(a) {
-  return a?.reason === "price_unclear" && Object.keys(a).length === 1;
+  const expected =
+    scenario === "decision" ? "alternative_offered" : "price_unclear";
+  return a?.reason === expected && Object.keys(a).length === 1;
 }
 function askedForTotal(text) {
   if (lang === "ja")
@@ -249,6 +293,7 @@ async function session(id, delayMs) {
       model,
       lang,
       mode: "assistant_ws",
+      scenario,
       input,
       delayMs,
       markerVerified: null,
@@ -371,9 +416,8 @@ async function session(id, delayMs) {
       if (
         (ty === "conversation.item.created" && item?.role === "user") ||
         (ty === "conversation.item.input_audio_transcription.completed" &&
-          /price|fifteen|fifty|prezzo|quindici|料金|円|千/i.test(
-            f.transcript || "",
-          ))
+          typeof f.transcript === "string" &&
+          f.transcript.trim().length > 0)
       )
         report.userAcknowledged = true;
       if (
@@ -385,6 +429,7 @@ async function session(id, delayMs) {
         const args = parsed(item.arguments);
         report.toolCalled = item.name === def.name;
         report.correctReason = validReason(args);
+        if (scenario === "routine") return finish("unnecessary_tool");
         if (!callId || !report.toolCalled || !report.correctReason) {
           finish("unexpected_tool");
           return;
@@ -395,6 +440,17 @@ async function session(id, delayMs) {
         if (!bridge.ownerClarification.pending) {
           finish("owner_question_rejected");
           return;
+        }
+        if (delayMs >= 30000) {
+          const gate = bridge.ownerClarification;
+          gate.typingEnabled = true;
+          if (
+            gate.extendForTyping(
+              bridge.context.request_id,
+              gate.question.nonce,
+            ) !== 200
+          )
+            return finish("owner_extension_rejected");
         }
         decision = setTimeout(() => {
           report.decisionMs = Math.round(performance.now() - receivedAt);
@@ -414,6 +470,9 @@ async function session(id, delayMs) {
         bridge.ownerClarification.providerCompleted(f);
         report.providerSuccess = f.status === "success";
         report.completedAfterOutput = report.outputSent;
+        report.completionElapsedMs = Math.round(performance.now() - receivedAt);
+        if (scenario !== "baseline" && !report.outputSent)
+          return finish("provider_closed_before_choice");
       }
       const rid = f.response_id || f.response?.id;
       if (ty === "response.created" && rid && callId) {
@@ -429,7 +488,10 @@ async function session(id, delayMs) {
         item.call_id === callId
       )
         report.outputAcknowledged = true;
-      if (report.outputSent && afterChoice.has(rid)) {
+      if (
+        (scenario === "routine" && !callId) ||
+        (report.outputSent && afterChoice.has(rid))
+      ) {
         if (/audio\.delta$/.test(ty) && typeof f.delta === "string")
           report.followupAudioBytes += Buffer.from(f.delta, "base64").length;
         if (/audio_transcript\.delta$/.test(ty)) answerText += f.delta || "";
@@ -442,11 +504,24 @@ async function session(id, delayMs) {
               .map((c) => c.transcript || c.text || "")
               .join(" ") || "";
           const all = answerText + " " + out;
+          if (scenario === "routine") {
+            report.routineQuestion =
+              /tax|price|included/i.test(all) && /\?/.test(all);
+            return finish(
+              report.routineQuestion
+                ? "routine_handled"
+                : "routine_not_clarified",
+            );
+          }
           report.followupAskedTotal = askedForTotal(all);
           if (useMarker)
             report.markerVerified = all.toLowerCase().includes(marker);
           if (
-            (useMarker ? report.markerVerified : report.followupAskedTotal) &&
+            (useMarker
+              ? report.markerVerified
+              : scenario === "decision"
+                ? /\?/.test(all)
+                : report.followupAskedTotal) &&
             (report.outputAcknowledged ||
               (report.providerSuccess && report.completedAfterOutput))
           )
@@ -494,7 +569,7 @@ async function assistant() {
   const defaultTimeout = process.env.OWNER_TOOL_TEST_DEFAULT_TIMEOUT === "true";
   const testTool = defaultTimeout
     ? { type: clarificationTool.type, client_side_tool: def }
-    : clarificationTool;
+    : { ...clarificationTool, timeout_ms: timeoutMs };
   const profile = await json(host + "/assistants", "POST", {
     name,
     model,
@@ -552,15 +627,32 @@ async function assistant() {
     if (!defaultTimeout) {
       const persisted = await json(uri, "GET");
       const saved = persisted.tools?.[0];
-      if (saved?.timeout_ms !== clarificationTool.timeout_ms)
+      console.log(
+        JSON.stringify({
+          requestedTimeoutMs: timeoutMs,
+          persistedTimeoutMs: saved?.timeout_ms,
+          scenario,
+        }),
+      );
+      if (saved?.timeout_ms !== timeoutMs)
         throw Error(
           "Provider did not persist the requested client tool timeout",
         );
     }
-    for (const ms of [5000, 25000]) {
+    const delays =
+      delayMs === null
+        ? scenario === "baseline"
+          ? [5000, 25000]
+          : [5000]
+        : [delayMs];
+    for (const ms of delays) {
       const report = await session(profile.id, ms);
       console.log(JSON.stringify(report));
-      if (report.outcome !== "decision_observed") process.exitCode = 1;
+      if (
+        report.outcome !==
+        (scenario === "routine" ? "routine_handled" : "decision_observed")
+      )
+        process.exitCode = 1;
       if (!report.correctReason) break;
     }
   } finally {

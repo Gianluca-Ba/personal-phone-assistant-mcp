@@ -13,14 +13,16 @@ const noStore = { "Cache-Control": "no-store" };
 const empty = (status) => new Response(null, { status, headers: noStore });
 const state = (revision) => Response.json({ revision }, { headers: noStore });
 
-function proof(key, purpose, text) {
-  return createHmac("sha256", key)
-    .update("ppa/staging/" + purpose + "\n" + text)
+function proof(env, purpose, text) {
+  const scope =
+    env.OWNER_PORTAL_MODE === "production" ? "production" : "staging";
+  return createHmac("sha256", env.OWNER_PUSH_STORAGE_KEY)
+    .update("ppa/" + scope + "/" + purpose + "\n" + text)
     .digest("base64url");
 }
 
 function digest(password, salt, env) {
-  const peppered = proof(env.OWNER_PUSH_STORAGE_KEY, "password/v1", password);
+  const peppered = proof(env, "password/v1", password);
   return pbkdf2Sync(
     peppered,
     Buffer.from(salt, "base64url"),
@@ -38,11 +40,7 @@ const passwordField = (value) =>
   typeof value === "string" && value.length >= 1 && value.length <= 256;
 
 async function takeAttempt(storage, source, env) {
-  const bucket = proof(
-    env.OWNER_PUSH_STORAGE_KEY,
-    "password-attempt/v1",
-    source,
-  );
+  const bucket = proof(env, "password-attempt/v1", source);
   const now = Date.now();
   return storage.transaction(async (tx) => {
     const current = (await tx.get(attemptsKey)) ?? [];
@@ -98,12 +96,25 @@ export async function requestStagePassword(env, operation, data) {
 }
 
 export async function routeStagePasswordInternal(request, storage, env) {
+  if (
+    env.OWNER_PUSH_MODE !== "staging" ||
+    env.OWNER_CLARIFICATION_MODE !== "staging" ||
+    env.OWNER_PORTAL_MODE === "production"
+  )
+    return null;
+  return routePasswordInternal(request, storage, env);
+}
+
+export async function routeProductionPasswordInternal(request, storage, env) {
+  if (env.OWNER_PORTAL_MODE !== "production") return null;
+  return routePasswordInternal(request, storage, env);
+}
+
+async function routePasswordInternal(request, storage, env) {
   const url = new URL(request.url);
   if (url.origin !== internal || !url.pathname.startsWith(prefix)) return null;
   const operation = url.pathname.slice(prefix.length);
   if (
-    env.OWNER_PUSH_MODE !== "staging" ||
-    env.OWNER_CLARIFICATION_MODE !== "staging" ||
     typeof env.OWNER_PUSH_STORAGE_KEY !== "string" ||
     env.OWNER_PUSH_STORAGE_KEY.length < 32 ||
     !["state", "verify", "change"].includes(operation) ||
@@ -112,11 +123,7 @@ export async function routeStagePasswordInternal(request, storage, env) {
     return empty(404);
   if (request.method !== (operation === "state" ? "GET" : "POST"))
     return empty(405);
-  const bootstrap = proof(
-    env.OWNER_PUSH_STORAGE_KEY,
-    "password-bootstrap/v1",
-    env.OWNER_PANEL_SECRET,
-  );
+  const bootstrap = proof(env, "password-bootstrap/v1", env.OWNER_PANEL_SECRET);
   if (operation === "state") {
     const record = activeRecord(await storage.get(verifierKey), bootstrap);
     return state(record?.revision ?? null);
