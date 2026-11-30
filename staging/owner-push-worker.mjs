@@ -16,6 +16,7 @@ import {
 } from "./owner-push-monitor.mjs";
 import { routeStageDevices } from "./owner-push-devices.mjs";
 import { routeStagePasswordInternal } from "./owner-push-password.mjs";
+import { demoConversation } from "./owner-demo-conversation.mjs";
 
 const internal = "https://owner-push.internal";
 const receipt = "/simulated-receipt";
@@ -197,6 +198,9 @@ export class SyntheticPushCall extends DurableObject {
           id,
           { realtime: true, booking },
         );
+        const conversation = demoConversation(scenario, booking);
+        await stage.fixture.recipient(conversation.utterance);
+        stage.fixture.b.context.owner_demo_summary = conversation.summary;
         this.stage = stage;
         Object.assign(stage.fixture.b.env, {
           OWNER_PUSH_MODE: "staging",

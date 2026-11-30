@@ -14,6 +14,8 @@ Il prototipo HTTPS è disponibile nel [pannello di staging](https://ppa-owner-pu
 
 ### Rispondere mentre l’assistente attende
 
+**Finora nella chiamata** riporta l’obiettivo, i passaggi rilevanti della conversazione simulata e il punto ancora aperto. Nella pagina successiva all’invio conserva il contesto e indica che la scelta registrata attende l’esito dell’interlocutore.
+
 Quando inizi a scrivere nella domanda personalizzata, la demo estende una volta la finestra di risposta a due minuti dal primo carattere valido. Il pannello invia soltanto il segnale che stai scrivendo. La bozza resta nel browser fino all’invio. Il pulsante **Chiedi un minuto di tempo** usa la stessa finestra e consegna al destinatario simulato un messaggio in cui Gianluca chiede di attendere mentre verifica. Il tempo residuo e la richiesta di attesa valgono per tutti i dispositivi.
 
 Da **Prova una prenotazione** puoi scegliere un’offerta senza pagamento o con pagamento anticipato. Il pannello mostra l’orario, il destinatario e il totale prima della decisione. Per una prenotazione senza pagamento puoi chiedere la conferma esatta o proporre un altro orario nella domanda personalizzata. Quando è richiesto un pagamento, la scelta chiede la modalità ufficiale al destinatario e lascia la prenotazione in sospeso. Il pagamento andrebbe inserito sul canale dell’esercente. Le prove usano offerte e destinatari simulati.

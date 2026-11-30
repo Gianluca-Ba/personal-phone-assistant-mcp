@@ -160,6 +160,9 @@ async function checkMonitor() {
     const initial = await question({ scenario: "follow_up" });
     const first = await event((state) => state.kind === "question");
     assert.equal(first.panelUrl, initial.panelUrl);
+    const firstPanel = await (await get(initial.panelUrl)).text();
+    assert.match(firstPanel, /Finora nella chiamata/);
+    assert.match(firstPanel, /Interlocutore/);
     assert.equal(
       (await answer(initial, "request_wait", "https://other.example.test"))
         .status,
@@ -193,7 +196,10 @@ async function checkMonitor() {
     assert.notEqual(followUp.panelUrl, initial.panelUrl);
     const next = await get(followUp.panelUrl);
     assert.equal(next.status, 200);
-    const nonce = (await next.text()).match(
+    const followUpPanel = await next.text();
+    assert.match(followUpPanel, /Finora nella chiamata/);
+    assert.match(followUpPanel, /chiarimento/i);
+    const nonce = followUpPanel.match(
       /name="nonce" value="([a-f0-9-]{36})"/,
     )?.[1];
     assert.ok(nonce);

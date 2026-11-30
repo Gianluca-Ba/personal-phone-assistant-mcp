@@ -273,6 +273,10 @@ try {
   await deepLink.goto(origin + target);
   assert.equal(new URL(deepLink.url()).pathname, "/owner/accesso");
   await completeLogin(deepLink, target);
+  await deepLink
+    .getByRole("heading", { name: "Finora nella chiamata" })
+    .waitFor();
+  await deepLink.getByText(/costo base di ¥2[.\s]?000/).waitFor();
   const responseFor = (choice) => (r) =>
     r.request().method() === "POST" &&
     new URL(r.url()).pathname === target &&
@@ -340,6 +344,7 @@ try {
   await deepLink
     .getByText("Domanda di follow-up", { exact: true })
     .waitFor({ timeout: 9000 });
+  await deepLink.getByText(/Hai chiesto un chiarimento\./).waitFor();
   assert.notEqual(observer.url(), firstOfTwo);
   assert.equal(observer.url(), deepLink.url());
   await deepLink
@@ -369,6 +374,9 @@ try {
     const card = deepLink.getByRole("region", {
       name: "Offerta di prenotazione simulata",
     });
+    await deepLink
+      .getByRole("heading", { name: "Finora nella chiamata" })
+      .waitFor();
     await card.getByText("Studio Esempio", { exact: true }).waitFor();
     await card.getByText("Prenotazione di prova", { exact: true }).waitFor();
     await card.getByText(/14:30.*JST/).waitFor();

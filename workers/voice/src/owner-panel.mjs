@@ -70,6 +70,43 @@ function escapeHTML(text) {
   );
 }
 
+const speakerLabels = new Map([
+  ["assistente", "Assistente"],
+  ["interlocutore", "Interlocutore"],
+  ["proprietario", "Tu"],
+]);
+
+function summaryText(value) {
+  if (typeof value !== "string") return "";
+  return value
+    .slice(0, 1024)
+    .replace(/[\p{C}\s]+/gu, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+function callSummaryCard(summary, recorded) {
+  if (!Array.isArray(summary?.exchanges)) return "";
+  const goal = summaryText(summary.goal);
+  const pending = recorded
+    ? "La scelta è stata registrata. L’esito presso l’interlocutore resta da verificare."
+    : summaryText(summary.pending);
+  const exchanges = summary.exchanges.slice(0, 6).flatMap((exchange) => {
+    const speaker = speakerLabels.get(exchange?.speaker);
+    const text = summaryText(exchange?.summary);
+    return speaker && text
+      ? [`<li><strong>${speaker}</strong> ${escapeHTML(text)}</li>`]
+      : [];
+  });
+  if (!goal || !exchanges.length) return "";
+  return `<section class="call-summary" aria-labelledby="call-summary-title">
+    <h2 id="call-summary-title">Finora nella chiamata</h2>
+    <p><strong>Obiettivo</strong> ${escapeHTML(goal)}</p>
+    <ol>${exchanges.join("")}</ol>
+    ${pending ? `<p><strong>In sospeso</strong> ${escapeHTML(pending)}</p>` : ""}
+  </section>`;
+}
+
 function bookingCard(question) {
   const offer = question.bookingOffer;
   if (!offer) return "";
@@ -440,15 +477,21 @@ export async function routeOwnerPanel(request, env, session = null) {
       ? 0
       : Math.max(0, RETURN_HOME_MS - (bridge.now() - receiptAt));
   const remainingMs = q ? Math.max(0, q.deadline - bridge.now()) : 0;
+  const summary =
+    monitor && env.OWNER_PUSH_DEMO === "synthetic"
+      ? callSummaryCard(bridge.context.owner_demo_summary, state === "recorded")
+      : "";
   const content =
     state === "recorded"
       ? `<p class="receipt">Richiesta registrata</p>
     ${q.bookingChoice === "accept_booking" ? "<p>Accettazione dell’orario registrata. La conferma della prenotazione spetta all’esercente.</p>" : q.bookingChoice === "request_checkout" ? "<p>Richiesta del canale di pagamento registrata. La prenotazione resta in sospeso.</p>" : ""}
     <a class="home-link" href="/owner/">Torna alla home</a>
-    <p>Ritorno alla home tra <span data-return-home-ms="${returnDelay}" aria-live="off">${Math.ceil(returnDelay / 1000)}</span> s.</p>`
+    <p>Ritorno alla home tra <span data-return-home-ms="${returnDelay}" aria-live="off">${Math.ceil(returnDelay / 1000)}</span> s.</p>
+    ${summary}`
       : gate.pending
         ? `<p>${q.title}</p><p>Rispondi entro <time datetime="${new Date(q.deadline).toISOString()}"${typing ? ' data-owner-deadline data-typing-extended="' + (q.typingExtended === true) + '" data-wait-requested="' + (q.waitRequested === true) + '"' : ""}>${tokyoTime.format(q.deadline)} JST</time> (ora di Tokyo).${typing ? ' Restano <span data-owner-countdown aria-live="off">' + Math.ceil(remainingMs / 1000) + " s</span>." : ""}</p>
     ${typing ? '<p data-owner-extension-status role="status">' + escapeHTML(timingMessage(q)) + '</p><button type="button" data-owner-ask-wait' + (q.waitRequested ? " disabled" : "") + ">Chiedi un minuto di tempo</button>" : ""}
+    ${summary}
     ${monitor ? bookingCard(q) : ""}
     <form method="post" data-remaining-ms="${remainingMs}"><input type="hidden" name="nonce" value="${q.nonce}"><button name="choice" value="clarify">${q.clarifyLabel}</button>
     <button name="choice" value="close">Concludi e lascia la questione aperta</button></form>
@@ -468,7 +511,7 @@ export async function routeOwnerPanel(request, env, session = null) {
   const nonce = crypto.randomUUID();
   return response(
     `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Decisione sulla chiamata</title>
-    <style>body{font:1rem/1.5 system-ui;margin:3rem auto;max-width:32rem;padding:0 1rem;color:#142936;background:#f8faf9}button{display:block;margin:1rem 0;padding:.7rem 1rem;font:inherit;cursor:pointer}code{overflow-wrap:anywhere}.booking-offer{padding:.9rem 1rem;background:white;border:1px solid #acbabd;border-radius:.5rem}.booking-offer h2{margin:0 0 .7rem;font-size:1.15rem}.booking-offer dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.22rem .8rem}.booking-offer dt{font-weight:600}.booking-offer dd{margin:0;overflow-wrap:anywhere}.booking-offer button{background:#0a5b52;border:0;border-radius:.5rem;color:white;font-weight:600;margin-bottom:0}.custom{border-top:1px solid #acbabd;padding-top:1rem}.custom label{font-weight:600}.custom p{margin:.35rem 0 .6rem}.custom textarea{box-sizing:border-box;width:100%;padding:.6rem;font:inherit;resize:vertical}button:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid #0a5b52;outline-offset:2px}.receipt{color:#0a5b52;font-size:1.25rem;font-weight:700}.home-link{display:inline-block;background:#0a5b52;color:white;padding:.7rem 1rem;border-radius:.5rem;margin-bottom:.35rem}</style>
+    <style>body{font:1rem/1.5 system-ui;margin:3rem auto;max-width:32rem;padding:0 1rem;color:#142936;background:#f8faf9}button{display:block;margin:1rem 0;padding:.7rem 1rem;font:inherit;cursor:pointer}code{overflow-wrap:anywhere}.booking-offer,.call-summary{padding:.9rem 1rem;background:white;border:1px solid #acbabd;border-radius:.5rem}.booking-offer h2,.call-summary h2{margin:0 0 .7rem;font-size:1.15rem}.call-summary{margin:.9rem 0;overflow-wrap:anywhere}.call-summary p{margin:.5rem 0}.call-summary ol{margin:.5rem 0;padding-inline-start:1.2rem}.call-summary li+li{margin-top:.35rem}.booking-offer dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.22rem .8rem}.booking-offer dt{font-weight:600}.booking-offer dd{margin:0;overflow-wrap:anywhere}.booking-offer button{background:#0a5b52;border:0;border-radius:.5rem;color:white;font-weight:600;margin-bottom:0}.custom{border-top:1px solid #acbabd;padding-top:1rem}.custom label{font-weight:600}.custom p{margin:.35rem 0 .6rem}.custom textarea{box-sizing:border-box;width:100%;padding:.6rem;font:inherit;resize:vertical}button:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid #0a5b52;outline-offset:2px}.receipt{color:#0a5b52;font-size:1.25rem;font-weight:700}.home-link{display:inline-block;background:#0a5b52;color:white;padding:.7rem 1rem;border-radius:.5rem;margin-bottom:.35rem}</style>
     ${monitor ? '<script src="/owner/monitor.js" defer></script>' : ""}</head>
     <body><main><h1>Decisione sulla chiamata</h1>${env.OWNER_STAGE_FOLLOW_UP === "enabled" ? "<p>Domanda di follow-up</p>" : ""}<p>Richiesta <code>${match[1]}</code></p>
     <section id="decision" data-state="${state}"${monitor && q ? ' data-monitor-deadline="' + (q.initialDeadline ?? q.deadline) + '"' : ""}${typing ? ' data-typing-extension="enabled"' : ""} aria-live="polite">${content}</section>
