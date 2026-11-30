@@ -342,8 +342,52 @@ try {
   await deepLink.getByText(receipt, { exact: true }).waitFor();
   await deepLink.getByRole("link", { name: goHome }).click();
   await deepLink.waitForURL(origin + "/owner/");
+
+  for (const { scenario, action, total, acknowledgement } of [
+    {
+      scenario: "Senza pagamento",
+      action: "Accetta l’orario e chiedi conferma",
+      total: /^0\s*JPY$/,
+      acknowledgement: "Accettazione dell’orario registrata.",
+    },
+    {
+      scenario: "Con pagamento anticipato",
+      action: "Chiedi il canale di pagamento ufficiale",
+      total: /^3[.\u00a0 ]?000\s*JPY$/,
+      acknowledgement: "Richiesta del canale di pagamento registrata.",
+    },
+  ]) {
+    verification = scenario;
+    await deepLink.getByText("Prova una prenotazione", { exact: true }).click();
+    await deepLink.getByRole("button", { name: scenario, exact: true }).click();
+    const card = deepLink.getByRole("region", {
+      name: "Offerta di prenotazione simulata",
+    });
+    await card.getByText("Studio Esempio", { exact: true }).waitFor();
+    await card.getByText("Prenotazione di prova", { exact: true }).waitFor();
+    await card.getByText(/14:30.*JST/).waitFor();
+    await card.getByText(total).waitFor();
+    assert.deepEqual(
+      await card
+        .locator("form input")
+        .evaluateAll((fields) => fields.map((field) => field.name)),
+      ["nonce", "offerId"],
+    );
+    if (scenario === "Con pagamento anticipato")
+      assert.equal(
+        await card
+          .getByRole("button", { name: "Accetta l’orario e chiedi conferma" })
+          .count(),
+        0,
+      );
+    await deepLink.getByLabel("La tua domanda per l’interlocutore").waitFor();
+    await card.getByRole("button", { name: action, exact: true }).click();
+    await deepLink.getByText(acknowledgement, { exact: false }).waitFor();
+    await deepLink.getByRole("link", { name: goHome }).click();
+    await deepLink.waitForURL(origin + "/owner/");
+  }
   console.log(
-    `WebKit iPhone 13 ${mode}: login, secure session, menu, custom decision, 30s home return and two-tab monitor updates including follow-up verified.`,
+    `WebKit iPhone 13 ${mode}: login, secure session, menu, custom decision, 30s home return, two-tab monitor with follow-up, and free and prepaid booking decisions verified.`,
   );
 } catch (error) {
   const sanitized = password

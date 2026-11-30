@@ -30,13 +30,77 @@ const server = createServer(async (req, res) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = "http://127.0.0.1:" + server.address().port;
 
-async function pending() {
+async function pending({ typing = false } = {}) {
   const stage = await syntheticOwnerCall(origin, password, undefined, {
     realtime: true,
   });
+  if (typing) {
+    stage.env.OWNER_STAGE_MONITOR = "enabled";
+    stage.env.OWNER_STAGE_TYPING = "enabled";
+    stage.fixture.b.ownerClarification.typingEnabled = true;
+  }
   stages.set(new URL(stage.url).pathname, stage);
   const decision = stage.tool().then(() => stage.acknowledgeToolOutput());
   return { stage, decision };
+}
+
+async function exerciseTyping(context, page) {
+  const writing = await pending({ typing: true });
+  const observer = await context.newPage();
+  await Promise.all([
+    page.goto(writing.stage.url),
+    observer.goto(writing.stage.url),
+  ]);
+  const field = page.getByRole("textbox", {
+    name: "La tua domanda per l’interlocutore",
+  });
+  const draft = "Vorrei sapere il totale.";
+  const [first] = await Promise.all([
+    page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url() === writing.stage.url,
+    ),
+    field.fill(draft),
+  ]);
+  assert.equal(first.status(), 200);
+  const firstBody = new URLSearchParams(first.request().postData());
+  assert.equal(firstBody.get("choice"), "typing");
+  assert.deepEqual([...firstBody.keys()].sort(), ["choice", "nonce"]);
+  const timing = await first.json();
+  assert.equal(timing.typingExtended, true);
+  assert.equal(timing.waitRequested, false);
+  assert.ok(timing.remainingMs > 118_000 && timing.remainingMs <= 120_000);
+  await observer.getByText("Tempo di scrittura esteso.").waitFor();
+  assert.equal(await field.inputValue(), draft);
+  assert.equal(await field.evaluate((e) => e === document.activeElement), true);
+
+  const wait = observer.getByRole("button", {
+    name: "Chiedi un minuto di tempo",
+  });
+  const [asked] = await Promise.all([
+    observer.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url() === writing.stage.url,
+    ),
+    wait.click(),
+  ]);
+  const answer = await asked.json();
+  assert.equal(answer.newNotice, true);
+  assert.equal(answer.expiresAt, timing.expiresAt);
+  await page.getByText("Avviso simulato.", { exact: false }).waitFor();
+  assert.equal(await field.inputValue(), draft);
+  assert.equal(await field.evaluate((e) => e === document.activeElement), true);
+  assert.equal(await wait.isDisabled(), true);
+
+  writing.stage.fixture.advance(31_000);
+  const [accepted] = await Promise.all([
+    page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url() === writing.stage.url,
+    ),
+    page.getByRole("button", { name: "Invia la tua domanda" }).click(),
+  ]);
+  assert.equal(accepted.status(), 303);
+  await writing.decision;
+  await page.getByText("Richiesta registrata", { exact: true }).waitFor();
+  await observer.close();
 }
 
 async function exercise(engine, executablePath) {
@@ -103,8 +167,9 @@ async function exercise(engine, executablePath) {
     );
     assert.equal(JSON.parse(output.item.output).question, sample);
     assert.equal(await page.getByText(sample, { exact: true }).count(), 0);
+    await exerciseTyping(context, page);
     console.log(
-      `${engine.name()}: native same-origin POSTs return 303, polling preserves the focused draft, and the synthetic provider receives one custom question.`,
+      `${engine.name()}: native same-origin POSTs return 303, polling preserves the focused draft, and the synthetic provider receives one custom question. Confirmed a two-minute typing window and one wait notice across two tabs.`,
     );
   } finally {
     await browser.close();

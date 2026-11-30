@@ -160,10 +160,34 @@ async function checkMonitor() {
     const initial = await question({ scenario: "follow_up" });
     const first = await event((state) => state.kind === "question");
     assert.equal(first.panelUrl, initial.panelUrl);
+    assert.equal(
+      (await answer(initial, "request_wait", "https://other.example.test"))
+        .status,
+      403,
+    );
+    const typing = await answer(initial, "typing");
+    assert.equal(typing.status, 200);
+    const extension = await typing.json();
+    assert.ok(
+      extension.remainingMs > 118000 && extension.remainingMs <= 120000,
+    );
+    assert.equal(extension.simulatedRecipientNotified, false);
+    const extended = await event((state) => state.expiresAt > first.expiresAt);
+    assert.equal(extended.panelUrl, initial.panelUrl);
+    assert.equal(extended.openedAt, first.openedAt);
+    assert.equal(extended.expiresAt, extension.expiresAt);
+    const ask = await (await answer(initial, "request_wait")).json();
+    assert.equal(ask.expiresAt, extension.expiresAt);
+    assert.equal(ask.newNotice, true);
+    assert.equal(ask.simulatedRecipientNotified, true);
+    assert.match(ask.notice, /Gianluca sta verificando/);
+    const again = await (await answer(initial, "request_wait")).json();
+    assert.equal(again.expiresAt, extension.expiresAt);
+    assert.equal(again.newNotice, false);
     assert.equal((await answer(initial, "clarify")).status, 303);
     assert.equal((await answer(initial, "clarify")).status, 409);
     const blank = await event((state) => state.panelUrl === null);
-    assert.ok(blank.revision > first.revision);
+    assert.ok(blank.revision > extended.revision);
     const followUp = await event((state) => state.kind === "follow_up");
     assert.ok(followUp.revision > blank.revision);
     assert.notEqual(followUp.panelUrl, initial.panelUrl);

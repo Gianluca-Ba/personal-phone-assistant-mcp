@@ -8,7 +8,7 @@ export async function syntheticOwnerCall(
   origin,
   secret,
   requestId = crypto.randomUUID(),
-  { realtime = false } = {},
+  { realtime = false, booking = null } = {},
 ) {
   const started = performance.now();
   const wallStart = realtime ? Date.now() : 0;
@@ -41,7 +41,9 @@ export async function syntheticOwnerCall(
     Bridge: StagingBridge,
     requestId,
     destination: "+12025550106",
-    instructions: "Ask the price of a synthetic service. Do not book.",
+    instructions: booking
+      ? "This is a simulation. Ask about the specific synthetic offer. The owner may authorize requesting a free reservation for that exact offer. If payment is required, ask for the official payment method and leave the reservation pending."
+      : "Ask the price of a synthetic service. Do not book.",
   });
   const bridge = fixture.b,
     env = bridge.env;
@@ -84,10 +86,15 @@ export async function syntheticOwnerCall(
       },
     });
   }
+  const recipient = { notices: [] };
   return {
     fixture: { ...fixture, now: bridge.now },
     env,
     tool,
+    recipient,
+    tellSimulatedRecipient(notice) {
+      recipient.notices.push(notice);
+    },
     async acknowledgeToolOutput() {
       const gate = bridge.ownerClarification;
       if (

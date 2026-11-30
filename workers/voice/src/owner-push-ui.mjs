@@ -40,6 +40,7 @@ button:focus-visible,a:focus-visible{outline:3px solid #b66423;outline-offset:3p
 small{display:block;font-size:.9rem;line-height:1.55;color:#465c57;margin-top:1rem}
 .panel-header{display:flex;align-items:center;justify-content:space-between;gap:.7rem}.panel-menu{position:relative}.panel-menu summary{cursor:pointer;padding:.55rem .65rem;color:#0a5b52;font-weight:700;white-space:nowrap}.panel-menu nav{position:absolute;z-index:1;right:0;min-width:max-content;background:white;border:1px solid #cfd9d3;border-radius:.55rem;padding:.4rem}.panel-menu a{display:block;color:#07574e;padding:.7rem}.panel-menu summary:focus-visible{outline:3px solid #b66423}.monitor-status{color:#465c57}
 #follow-up-demo{color:#07574e;background:transparent;border:1px solid #88a39b;font-weight:600}
+.booking-demo{margin-top:1rem}.booking-demo summary{cursor:pointer;color:#07574e;font-weight:700;padding:.55rem 0}.booking-demo button{margin-top:.65rem;color:#07574e;background:transparent;border:1px solid #88a39b}
 </style>
 <script src="/owner/app.js" defer></script>${monitor ? '<script src="/owner/monitor.js" defer></script>' : ""}</head><body><main>
 <header class="panel-header"><div class="brand"><img src="/owner/icon-192.png" alt="">Assistente telefonico</div>${monitor ? menu : ""}</header><h1>Avvisi delle chiamate</h1>
@@ -52,6 +53,7 @@ small{display:block;font-size:.9rem;line-height:1.55;color:#465c57;margin-top:1r
 <small id="simulation" hidden>Ambiente di prova. Gli invii sono simulati sul server. Il dispositivo può chiedere il permesso di ricevere notifiche.</small>
 <button type="button" id="demo" hidden>Prova una domanda simulata</button>
 ${monitor ? '<button type="button" id="follow-up-demo" hidden>Prova due domande successive</button>' : ""}
+${monitor ? '<details id="booking-demo" class="booking-demo" hidden><summary>Prova una prenotazione</summary><button type="button" data-booking="booking_free">Senza pagamento</button><button type="button" data-booking="booking_prepaid">Con pagamento anticipato</button></details>' : ""}
 <p id="demo-status" role="status" hidden></p></main></body></html>`;
 
 // Served as first-party JavaScript so the authenticated page needs no inline script.
@@ -62,6 +64,8 @@ const install = document.getElementById("install");
 let registration, subscription, serverKey, operation;
 const demo = document.getElementById("demo");
 const followUpDemo = document.getElementById("follow-up-demo");
+const bookingDemo = document.getElementById("booking-demo");
+const bookingButtons = document.querySelectorAll("[data-booking]");
 const demoStatus = document.getElementById("demo-status");
 const panelPath = /^\/owner\/calls\/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/;
 function display(message, label, next) {
@@ -177,11 +181,13 @@ async function init() {
   install.hidden = true;
   demo.hidden = true;
   if (followUpDemo) followUpDemo.hidden = true;
+  if (bookingDemo) bookingDemo.hidden = true;
   try {
     const config = await (await api("config")).json();
     document.getElementById("simulation").hidden = config.simulated !== true;
     demo.hidden = config.demoUrl !== "/owner/push/demo";
     if (followUpDemo) followUpDemo.hidden = demo.hidden || config.simulated !== true;
+    if (bookingDemo) bookingDemo.hidden = demo.hidden || config.simulated !== true;
     demo.textContent =
       config.simulated === false
         ? "Prova un avviso sul mio iPhone"
@@ -268,6 +274,7 @@ async function startDemo(button, payload) {
   if (button.disabled || button.hidden) return;
   demo.disabled = true;
   if (followUpDemo) followUpDemo.disabled = true;
+  for (const booking of bookingButtons) booking.disabled = true;
   demoStatus.hidden = false;
   demoStatus.textContent = "Apertura della domanda…";
   try {
@@ -287,12 +294,17 @@ async function startDemo(button, payload) {
   } finally {
     demo.disabled = false;
     if (followUpDemo) followUpDemo.disabled = false;
+    for (const booking of bookingButtons) booking.disabled = false;
   }
 }
 demo.addEventListener("click", () => startDemo(demo, {}));
 followUpDemo?.addEventListener("click", () =>
   startDemo(followUpDemo, { scenario: "follow_up" }),
 );
+for (const booking of bookingButtons)
+  booking.addEventListener("click", () =>
+    startDemo(booking, { scenario: booking.dataset.booking }),
+  );
 void init();`;
 
 const serviceWorker = String.raw`"use strict";

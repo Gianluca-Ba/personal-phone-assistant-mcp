@@ -41,6 +41,7 @@ function view(snapshot) {
   return {
     revision: snapshot.revision,
     panelUrl: question ? "/owner/calls/" + question.id : null,
+    openedAt: question?.openedAt ?? null,
     expiresAt: question?.expiresAt ?? null,
     kind: question?.kind ?? null,
   };
@@ -68,29 +69,43 @@ export class StageMonitor {
       for (const listener of this.listeners) listener.close();
       return empty(204);
     }
-    if (route !== "publish" && route !== "finish") return empty(404);
+    if (!["publish", "extend", "finish"].includes(route)) return empty(404);
     const question = await request.json().catch(() => null);
     if (
       typeof question?.id !== "string" ||
       !uuid.test(question.id) ||
       (route === "publish" &&
         (!["question", "follow_up"].includes(question.kind) ||
-          !Number.isSafeInteger(question.expiresAt) ||
+          !Number.isSafeInteger(question.openedAt))) ||
+      (route !== "finish" &&
+        (!Number.isSafeInteger(question.expiresAt) ||
           question.expiresAt <= Date.now() ||
-          question.expiresAt > Date.now() + 31000))
+          question.expiresAt >
+            Date.now() + (route === "publish" ? 31000 : 121000)))
     )
       return empty(400);
     const next = await this.storage.transaction(async (tx) => {
       const old = (await tx.get(key)) ?? initial;
-      const exists = old.questions.some(({ id }) => id === question.id);
-      if (exists === (route === "publish")) return null;
-      const active = old.questions.filter(
-        ({ id, expiresAt }) => id !== question.id && expiresAt > Date.now(),
-      );
+      const current = old.questions.find(({ id }) => id === question.id);
+      if (Boolean(current) === (route === "publish")) return null;
+      if (route === "extend" && current.expiresAt >= question.expiresAt)
+        return null;
+      const active = old.questions
+        .map((entry) =>
+          route === "extend" && entry.id === question.id
+            ? { ...entry, expiresAt: question.expiresAt }
+            : entry,
+        )
+        .filter(
+          ({ id, expiresAt }) =>
+            !(route === "finish" && id === question.id) &&
+            expiresAt > Date.now(),
+        );
       if (route === "publish")
         active.unshift({
           id: question.id,
           kind: question.kind,
+          openedAt: question.openedAt,
           expiresAt: question.expiresAt,
         });
       const next = {

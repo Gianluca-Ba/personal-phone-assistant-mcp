@@ -101,18 +101,21 @@ export async function routeOwnerPush(request, env) {
   const body = await readSmallObject(request);
   if (!body) return empty(400);
   if (path === "/owner/push/demo" && env.OWNER_PUSH_DEMO === "synthetic") {
-    const twoQuestions =
+    const demoScenarios = new Map([
+      ["follow_up", "two_questions"],
+      ["booking_free", "booking_free"],
+      ["booking_prepaid", "booking_prepaid"],
+    ]);
+    const scenario =
       env.OWNER_STAGE_MONITOR === "enabled" &&
       Object.keys(body).length === 1 &&
-      body.scenario === "follow_up";
-    if (Object.keys(body).length && !twoQuestions) return empty(400);
+      demoScenarios.get(body.scenario);
+    if (Object.keys(body).length && !scenario) return empty(400);
     const id = crypto.randomUUID();
     const call = env.VOICE_SESSIONS.get(env.VOICE_SESSIONS.idFromName(id));
     const result = await call.fetch("https://owner-push.internal/demo/" + id, {
       method: "POST",
-      ...(twoQuestions
-        ? { headers: { "X-Stage-Scenario": "two_questions" } }
-        : {}),
+      ...(scenario ? { headers: { "X-Stage-Scenario": scenario } } : {}),
     });
     return result.ok ? json({ panelUrl: "/owner/calls/" + id }) : empty(503);
   }

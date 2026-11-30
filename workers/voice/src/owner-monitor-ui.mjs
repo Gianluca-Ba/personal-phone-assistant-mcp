@@ -31,7 +31,8 @@ function update(value) {
     if (monitorStatus.textContent !== description)
       monitorStatus.textContent = description;
   }
-  if (pending && (!visibleDeadline || value.expiresAt >= visibleDeadline))
+  const openedAt = Number.isSafeInteger(value.openedAt) ? value.openedAt : value.expiresAt - 30000;
+  if (pending && (!visibleDeadline || openedAt + 30000 >= visibleDeadline))
     go(value.panelUrl);
 }
 async function poll() {

@@ -25,6 +25,23 @@ const panelCall = new RegExp("^/owner/calls/(" + uuid + ")$");
 const response = (status) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 
+function demoBooking(scenario) {
+  if (!["booking_free", "booking_prepaid"].includes(scenario)) return null;
+  const tokyoTomorrow = new Date(Date.now() + 33 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+  const free = scenario === "booking_free";
+  return Object.freeze({
+    id: crypto.randomUUID(),
+    merchant: "Studio Esempio",
+    service: "Prenotazione di prova",
+    startsAt: new Date(tokyoTomorrow + "T14:30:00+09:00").toISOString(),
+    totalMinor: free ? 0 : 3000,
+    currency: "JPY",
+    payment: free ? "none" : "checkout",
+  });
+}
+
 function stageMode(env) {
   if (
     env.OWNER_PUSH_DEMO !== "synthetic" ||
@@ -157,7 +174,12 @@ export class SyntheticPushCall extends DurableObject {
         const scenario = request.headers.get("X-Stage-Scenario");
         if (
           scenario !== null &&
-          !["two_questions", "follow_up"].includes(scenario)
+          ![
+            "two_questions",
+            "follow_up",
+            "booking_free",
+            "booking_prepaid",
+          ].includes(scenario)
         )
           return response(400);
         // The tombstone survives hibernation. No read or repeated POST may open
@@ -168,31 +190,41 @@ export class SyntheticPushCall extends DurableObject {
           return true;
         });
         if (!created) return response(409);
+        const booking = demoBooking(scenario);
         const stage = await syntheticOwnerCall(
           this.env.OWNER_PANEL_ORIGIN,
           this.env.OWNER_PANEL_SECRET,
           id,
-          { realtime: true },
+          { realtime: true, booking },
         );
         this.stage = stage;
         Object.assign(stage.fixture.b.env, {
           OWNER_PUSH_MODE: "staging",
+          OWNER_PUSH_DEMO: "synthetic",
           OWNER_PUSH_REGISTRY: this.env.OWNER_PUSH_REGISTRY,
           OWNER_STAGE_MONITOR: "enabled",
+          OWNER_STAGE_TYPING: "enabled",
           OWNER_STAGE_FOLLOW_UP:
             scenario === "follow_up" ? "enabled" : undefined,
         });
+        const gate = stage.fixture.b.ownerClarification;
+        gate.typingEnabled = true;
+        if (booking) gate.bookingOffer = booking;
         this.scenario = scenario;
         this.work = stage
           .tool(undefined, {
-            reason:
-              scenario === "follow_up" ? "answer_unclear" : "price_unclear",
+            reason: booking
+              ? "alternative_offered"
+              : scenario === "follow_up"
+                ? "answer_unclear"
+                : "price_unclear",
           })
           .then(() => stage.acknowledgeToolOutput());
         const question = stage.fixture.b.ownerClarification.question;
         this.publication = question
           ? updateStageMonitor(this.env, "publish", {
               id,
+              openedAt: question.initialDeadline - 30000,
               expiresAt: question.deadline,
               kind: scenario === "follow_up" ? "follow_up" : "question",
             }).catch(() => {})
@@ -228,7 +260,33 @@ export class SyntheticPushCall extends DurableObject {
             headers: { "Cache-Control": "no-store" },
           })
         : stageMissingPage(410);
+    const question = this.stage.fixture.b.ownerClarification.question;
+    const deadlineBefore = question?.deadline;
     const result = await this.stage.serve(request);
+    if (
+      request.method === "POST" &&
+      result.status === 200 &&
+      result.headers.get("Content-Type")?.startsWith("application/json")
+    ) {
+      const extension = await result.json();
+      if (extension.newNotice && this.stage.recipient.notices.length === 0) {
+        this.stage.tellSimulatedRecipient(extension.notice);
+      }
+      if (question?.deadline > deadlineBefore) {
+        await this.publication;
+        await updateStageMonitor(this.env, "extend", {
+          id: panel[1],
+          expiresAt: question.deadline,
+        }).catch(() => {});
+      }
+      return Response.json(
+        {
+          ...extension,
+          simulatedRecipientNotified: this.stage.recipient.notices.length === 1,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
     if (request.method === "POST" && result.status === 303) {
       await this.finishMonitor(panel[1]);
       if (this.scenario === "two_questions") {
