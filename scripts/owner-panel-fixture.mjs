@@ -11,8 +11,12 @@ export async function syntheticOwnerCall(
   { realtime = false } = {},
 ) {
   const started = performance.now();
+  const wallStart = realtime ? Date.now() : 0;
   class StagingBridge extends VoiceBridge {
     constructor(storage, env, deps) {
+      // The live rehearsal must share an absolute expiry with the panel and
+      // notification service. Manual fixtures keep their original fake date.
+      const epochOffset = realtime ? wallStart - deps.now() : 0;
       super(
         storage,
         {
@@ -24,7 +28,10 @@ export async function syntheticOwnerCall(
         {
           ...deps,
           now: realtime
-            ? () => deps.now() + Math.floor(performance.now() - started)
+            ? () =>
+                deps.now() +
+                epochOffset +
+                Math.floor(performance.now() - started)
             : deps.now,
         },
       );
