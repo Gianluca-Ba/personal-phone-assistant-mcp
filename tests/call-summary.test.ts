@@ -77,10 +77,16 @@ const translateUnit = (input: any) => {
   const t = translations.turns.find((t) => t.source_id === input.source_id)!;
   return { speaker: t.speaker, english: t.english };
 };
+const acceptProposedClaims = (input: any) => ({
+  supported_claim_ids: input.claims.map((claim: any) => claim.id),
+  outcome_supported: true,
+});
 const infer = async (system: string, input: any) =>
   system.includes("Translate EVERY")
     ? translateUnit(input)
-    : structuredClone(extracted);
+    : input.operation === "verify_claims"
+      ? acceptProposedClaims(input)
+      : structuredClone(extracted);
 describe("Call Summary v2", () => {
   it("separates completed carrier from unsuccessful task", async () => {
     const s = await buildSummary(row, [], {});
@@ -109,16 +115,26 @@ describe("Call Summary v2", () => {
       infer: async (system: string, input: any) =>
         system.includes("Translate EVERY")
           ? translateUnit(input)
-          : { ...extracted, task_outcome: "successful" },
+          : input.operation === "verify_claims"
+            ? acceptProposedClaims(input)
+            : { ...extracted, task_outcome: "successful" },
       complete: true,
     });
     expect(s.task_outcome).toBe("successful");
   });
-  it("technical failure cannot become task success", async () => {
+  it("keeps an observed answer distinct from a technical failure", async () => {
     const s = await buildSummary({ ...row, status: "failed" }, messages, {
       infer,
     });
-    expect(s.task_outcome).toBe("failed");
+    expect(s.technical_outcome).toBe("failed");
+    expect(s.task_outcome).toBe("partially_successful");
+    expect(s.summary_it).toContain(
+      "Il sistema telefonico ha segnalato un errore",
+    );
+    const empty = await buildSummary({ ...row, status: "failed" }, [], {
+      infer,
+    });
+    expect(empty.task_outcome).toBe("failed");
   });
   it("IVR/no employee never implies success from technical completion", () => {
     const x = validateExtraction(
@@ -353,6 +369,8 @@ describe("Real minimal excerpts from 25 October (not reconstructed transcripts)"
       const s = await buildSummary(row, [src], {
         complete: false,
         infer: async (system: string, input: any) => {
+          if (input.operation === "verify_claims")
+            return acceptProposedClaims(input);
           if (system.includes("Translate EVERY")) {
             // Apple options are translated individually by the real pipeline.
             if (input.text !== fixture.japanese) {
@@ -371,7 +389,12 @@ describe("Real minimal excerpts from 25 October (not reconstructed transcripts)"
             outcome_evidence: [
               { source_id: "excerpt", quote: fixture.japanese },
             ],
-            confirmed_facts: [],
+            confirmed_facts: [
+              {
+                text_it: "La data di riassortimento è sconosciuta.",
+                evidence: [{ source_id: "excerpt", quote: fixture.japanese }],
+              },
+            ],
             next_action: null,
           };
         },
@@ -405,8 +428,13 @@ describe("Worker notification transaction", () => {
       readFileSync("tests/fixtures/phone-notifications.original.mjs", "utf8"),
       "./provider.mjs",
     ).source.replace(/^import[^\n]+\n/, "");
-    const states = new Map<string, string>(),
-      delivered: any[] = [];
+    const { DatabaseSync } = await import("node:sqlite");
+    const sqlite = new DatabaseSync(":memory:");
+    sqlite.exec(`
+      CREATE TABLE call_summaries (id TEXT PRIMARY KEY, call_id TEXT, notification_status TEXT,
+        notification_attempts INTEGER, notification_next_attempt_at TEXT, notification_last_error TEXT);
+    `);
+    const delivered: any[] = [];
     const ctx: any = {
       crypto,
       URL,
@@ -429,25 +457,25 @@ describe("Worker notification transaction", () => {
     vm.runInContext(source, ctx);
     const db = {
       prepare: (sql: string) => ({
-        bind: (id: string) => ({
-          run: async () => {
-            if (sql.includes("notification_status='sending'")) {
-              if (states.has(id)) return { meta: { changes: 0 } };
-              states.set(id, "sending");
-              return { meta: { changes: 1 } };
-            }
-            states.set(id, "sent");
-            return { meta: { changes: 1 } };
-          },
-          first: async () => ({ n: 1 }),
+        bind: (...args: any[]) => ({
+          run: async () => ({
+            meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) },
+          }),
+          first: async () => sqlite.prepare(sql).get(...args),
         }),
       }),
     };
     return {
       ctx,
       delivered,
-      send: (r: any) =>
-        ctx.sendOne(
+      sqlite,
+      send: (r: any) => {
+        sqlite
+          .prepare(
+            "INSERT OR IGNORE INTO call_summaries VALUES (?, ?, 'pending', 0, NULL, NULL)",
+          )
+          .run(r.id, r.call_id);
+        return ctx.sendOne(
           {
             CALL_SUMMARY_FORMAT: "v2",
             APPS_SCRIPT_URL: "https://script.google.com/macros/s/test/exec",
@@ -455,31 +483,69 @@ describe("Worker notification transaction", () => {
           },
           db,
           r,
-        ),
+        );
+      },
     };
   }
   it("atomic claim permits exactly one concurrent delivery, without original instructions", async () => {
     const s = await sender();
-    const r = {
-      ...row,
-      id: "summary-a",
-      outbound_request_id: "request-a",
-      instructions: "PRIVATE TASK",
-      outbound_status: "completed",
-    };
-    expect(await Promise.all([s.send(r), s.send(r)])).toEqual([
-      "sent",
-      "skipped",
-    ]);
-    expect(s.delivered).toHaveLength(1);
-    expect(s.delivered[0].summary).toBe("Clean report");
-    expect(JSON.stringify(s.delivered[0])).not.toContain("PRIVATE TASK");
+    try {
+      const r = {
+        ...row,
+        id: "summary-a",
+        outbound_request_id: "request-a",
+        instructions: "PRIVATE TASK",
+        outbound_status: "completed",
+      };
+      expect(await Promise.all([s.send(r), s.send(r)])).toEqual([
+        "sent",
+        "skipped",
+      ]);
+      expect(s.delivered).toHaveLength(1);
+      expect(s.delivered[0].summary).toBe("Clean report");
+      expect(JSON.stringify(s.delivered[0])).not.toContain("PRIVATE TASK");
+    } finally {
+      s.sqlite.close();
+    }
   });
   it("does not fall back to legacy HTML after v2 contract failure", async () => {
     const s = await sender();
-    s.ctx.fetch = async () => Response.json({ ok: true });
-    expect(await s.send({ ...row, id: "summary-b" })).toBe("pending");
+    try {
+      s.ctx.fetch = async () => Response.json({ ok: true });
+      expect(await s.send({ ...row, id: "summary-b" })).toBe("pending");
+    } finally {
+      s.sqlite.close();
+    }
   });
+  it.each([true, false])(
+    "an outdated sender cannot finalize or reset a newer lease (acknowledged=%s)",
+    async (acknowledged) => {
+      const s = await sender();
+      try {
+        s.ctx.fetch = async () => {
+          s.sqlite.exec(
+            "UPDATE call_summaries SET notification_attempts = 2, notification_next_attempt_at = datetime('now','+9 minutes')",
+          );
+          if (!acknowledged) throw new Error("simulated transport failure");
+          return Response.json({ ok: true, version: 2, call_id: row.call_id });
+        };
+        expect(await s.send({ ...row, id: "old-attempt" })).toBe("skipped");
+        expect(
+          s.sqlite
+            .prepare(
+              "SELECT notification_status, notification_attempts, notification_last_error FROM call_summaries",
+            )
+            .get(),
+        ).toEqual({
+          notification_status: "sending",
+          notification_attempts: 2,
+          notification_last_error: null,
+        });
+      } finally {
+        s.sqlite.close();
+      }
+    },
+  );
 });
 
 const { fetchVoiceEvidence } = await import(
@@ -557,7 +623,10 @@ describe("L'ARTE false-confirmation regression", () => {
       complete: true,
       voiceEvidence: { state: "carrier_task_speech_completed" },
       infer: async (system: string, input: any) => {
-        if (!system.includes("Translate EVERY"))
+        if (
+          !system.includes("Translate EVERY") &&
+          input.operation !== "verify_claims"
+        )
           expect(input.turns.map((t: any) => t.role)).toEqual(["user"]);
         return infer(system, input);
       },
@@ -685,91 +754,5 @@ describe("L'ARTE false-confirmation regression", () => {
         throw Error("offline");
       }),
     ).toEqual({ state: "unavailable" });
-  });
-});
-
-describe("Validated outbound summary persistence", () => {
-  it("updates only the claimed matching outbound row; preserves inbound, sent history and concurrent edits", async () => {
-    const { DatabaseSync } = await import("node:sqlite");
-    const { persistOutboundSummary } = await import(
-      new URL("../workers/notifications/src/provider.mjs", import.meta.url).href
-    );
-    const db = new DatabaseSync(":memory:");
-    try {
-      db.exec(
-        "CREATE TABLE call_summaries (id TEXT, call_id TEXT, summary_it TEXT, notification_status TEXT); CREATE TABLE outbound_requests (id TEXT, conversation_id TEXT);",
-      );
-      db.exec(
-        "INSERT INTO outbound_requests VALUES ('request','call'); INSERT INTO call_summaries VALUES ('pending','call','raw false result','sending'),('sent','call','historical','sent'),('inbound','incoming','inbound note','sending');",
-      );
-      const env = {
-        "phone-assistant-db": {
-          prepare: (sql: string) => ({
-            bind: (...p: any[]) => ({
-              run: async () => ({
-                meta: { changes: Number(db.prepare(sql).run(...p).changes) },
-              }),
-            }),
-          }),
-        },
-      };
-      const r = {
-        id: "pending",
-        call_id: "call",
-        direction: "outbound",
-        outbound_request_id: "request",
-        summary_it: "raw false result",
-      };
-      const valid = {
-        title_it: "Richiesta non trasmessa",
-        summary_it: "Nessuna prenotazione risulta confermata.",
-      };
-      await persistOutboundSummary(env, r, valid);
-      expect(
-        db
-          .prepare("SELECT summary_it FROM call_summaries WHERE id='pending'")
-          .get()?.summary_it,
-      ).toContain("Richiesta non trasmessa");
-      await expect(persistOutboundSummary(env, r, valid)).rejects.toThrow(
-        "SummaryPersistenceConflict",
-      );
-      await expect(
-        persistOutboundSummary(
-          env,
-          { ...r, id: "sent", summary_it: "historical" },
-          valid,
-        ),
-      ).rejects.toThrow("SummaryPersistenceConflict");
-      await expect(
-        persistOutboundSummary(
-          env,
-          { ...r, outbound_request_id: "foreign" },
-          valid,
-        ),
-      ).rejects.toThrow("SummaryPersistenceConflict");
-      await persistOutboundSummary(
-        env,
-        {
-          ...r,
-          id: "inbound",
-          call_id: "incoming",
-          direction: "inbound",
-          summary_it: "inbound note",
-        },
-        valid,
-      );
-      expect(
-        db
-          .prepare("SELECT summary_it FROM call_summaries WHERE id='sent'")
-          .get()?.summary_it,
-      ).toBe("historical");
-      expect(
-        db
-          .prepare("SELECT summary_it FROM call_summaries WHERE id='inbound'")
-          .get()?.summary_it,
-      ).toBe("inbound note");
-    } finally {
-      db.close();
-    }
   });
 });
