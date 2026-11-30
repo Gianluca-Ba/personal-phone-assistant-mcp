@@ -16,6 +16,7 @@ async function setup() {
     choice = "clarify",
     url = stage.url,
     from = origin,
+    customText?: string,
   ) =>
     stage.serve(
       new Request(url, {
@@ -25,7 +26,11 @@ async function setup() {
           Origin: from,
           "Content-Type": "application/x-www-form-urlencoded",
         },
-        body: new URLSearchParams({ nonce, choice }),
+        body: new URLSearchParams({
+          nonce,
+          choice,
+          ...(customText === undefined ? {} : { customText }),
+        }),
       }),
     );
   return { stage, auth, get, answer };
@@ -212,7 +217,9 @@ it("serves the simulated call over loopback HTTP, authenticates the browser form
     expect(await (await fetch(url, { headers })).text()).toContain(
       "In ascolto",
     );
-    const panel = await (await fetch(url, { headers })).text();
+    const page = await fetch(url, { headers });
+    expect(page.headers.get("Referrer-Policy")).toBe("same-origin");
+    const panel = await page.text();
     expect(panel).toContain("Il costo non è chiaro");
     const nonce = panel.match(/name="nonce" value="([a-f0-9-]+)"/)![1];
     const response = await fetch(url, {
@@ -228,6 +235,47 @@ it("serves the simulated call over loopback HTTP, authenticates the browser form
   } finally {
     proc.kill();
   }
+});
+it("accepts a custom question once and keeps its text out of HTTP responses", async () => {
+  const { stage, get, answer } = await setup();
+  const wait = stage.tool(undefined, { reason: "price_unclear" }, "custom-q");
+  const panel = await (await get()).text();
+  const nonce = panel.match(/name="nonce" value="([a-f0-9-]+)"/)![1];
+  expect(panel).toContain('name="customText"');
+  expect(panel).toContain('maxlength="240"');
+  const customText =
+    "Il costo include la tariffa base?\n日本語で答えられますか？";
+  expect(
+    (await answer(nonce, "custom", stage.url, "null", customText)).status,
+  ).toBe(403);
+  const invalid = await answer(
+    nonce,
+    "custom",
+    stage.url,
+    origin,
+    "無".repeat(241),
+  );
+  expect(invalid.status).toBe(400);
+  expect(await invalid.text()).not.toContain("無");
+  expect(
+    (await answer(nonce, "clarify", stage.url, origin, customText)).status,
+  ).toBe(400);
+  const [first, repeat] = await Promise.all([
+    answer(nonce, "custom", stage.url, origin, customText),
+    answer(nonce, "custom", stage.url, origin, customText),
+  ]);
+  expect([first.status, repeat.status].sort()).toEqual([303, 409]);
+  expect(await repeat.text()).not.toContain(customText);
+  await wait;
+  const outputs = stage.fixture.b.voice.frames.filter(
+    (f: any) =>
+      f.item?.type === "function_call_output" && f.item.call_id === "custom-q",
+  );
+  expect(outputs).toHaveLength(1);
+  expect(JSON.parse(outputs[0].item.output).question).toBe(
+    "Il costo include la tariffa base? 日本語で答えられますか？",
+  );
+  expect(await (await get()).text()).not.toContain(customText);
 });
 it("rejects a pending answer as soon as the recipient closes the conversation", async () => {
   const { stage, get, answer } = await setup();

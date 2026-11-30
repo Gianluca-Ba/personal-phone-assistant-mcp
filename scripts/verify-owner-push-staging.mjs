@@ -117,12 +117,16 @@ async function question() {
   }
   throw Error("No active synthetic decision appeared");
 }
-function answer(q, choice, from = origin) {
+function answer(q, choice, from = origin, customText = "") {
   return send(origin + q.panelUrl, {
     method: "POST",
     redirect: "manual",
     headers: { ...auth(), Origin: from },
-    body: new URLSearchParams({ nonce: q.nonce, choice }),
+    body: new URLSearchParams({
+      nonce: q.nonce,
+      choice,
+      ...(choice === "custom" ? { customText } : {}),
+    }),
   });
 }
 async function waitForCount(count) {
@@ -157,68 +161,108 @@ async function test() {
     false,
     "Stage already has a device; preserve it",
   );
-  const recipient = createECDH("prime256v1");
-  recipient.generateKeys();
-  const endpoint = "https://web.push.apple.com/fixture-" + randomUUID();
-  const subscription = {
-    endpoint,
-    expirationTime: null,
-    keys: {
-      auth: randomBytes(16).toString("base64url"),
-      p256dh: recipient.getPublicKey().toString("base64url"),
-    },
-  };
+  const devices = Array.from({ length: 2 }, () => {
+    const recipient = createECDH("prime256v1");
+    recipient.generateKeys();
+    return {
+      endpoint: "https://web.push.apple.com/fixture-" + randomUUID(),
+      expirationTime: null,
+      keys: {
+        auth: randomBytes(16).toString("base64url"),
+        p256dh: recipient.getPublicKey().toString("base64url"),
+      },
+    };
+  });
+  const [firstDevice, secondDevice] = devices;
   assert.equal(
     (
       await post(
         "/owner/push/subscribe",
-        { subscription },
+        { subscription: firstDevice },
         "https://other.example.test",
       )
     ).status,
     403,
   );
   try {
-    assert.equal(
-      (await post("/owner/push/subscribe", { subscription })).status,
-      204,
-    );
-    assert.deepEqual(
-      await (await post("/owner/push/status", { endpoint })).json(),
-      { subscribed: true },
-    );
+    for (const subscription of devices)
+      assert.equal(
+        (await post("/owner/push/subscribe", { subscription })).status,
+        204,
+      );
+    for (const { endpoint } of devices)
+      assert.equal(
+        (await (await post("/owner/push/status", { endpoint })).json())
+          .subscribed,
+        true,
+      );
     const first = await question();
-    await waitForCount(before.count + 1);
+    await waitForCount(before.count + 2);
     assert.equal(
       (await answer(first, "clarify", "https://other.example.test")).status,
       403,
     );
-    assert.equal((await answer(first, "clarify")).status, 303);
-    assert.equal((await answer(first, "clarify")).status, 409);
+    assert.equal((await answer(first, "custom")).status, 400);
+    const customText = "税込みの合計金額はいくらですか？";
     assert.equal(
-      (await post("/owner/push/unsubscribe", { endpoint })).status,
+      (await answer(first, "custom", origin, customText)).status,
+      303,
+    );
+    assert.equal((await answer(first, "clarify")).status, 409);
+    const decided = await get(first.panelUrl);
+    assert.equal(decided.status, 200);
+    assert.ok(!(await decided.text()).includes(customText));
+    assert.equal(
+      (
+        await post("/owner/push/unsubscribe", {
+          endpoint: firstDevice.endpoint,
+        })
+      ).status,
       204,
     );
-    assert.deepEqual(
-      await (await post("/owner/push/status", { endpoint })).json(),
-      { subscribed: false },
+    assert.equal(
+      (
+        await (
+          await post("/owner/push/status", { endpoint: firstDevice.endpoint })
+        ).json()
+      ).subscribed,
+      false,
+    );
+    assert.equal(
+      (
+        await (
+          await post("/owner/push/status", { endpoint: secondDevice.endpoint })
+        ).json()
+      ).subscribed,
+      true,
     );
     const late = await question();
-    const now = await diag();
-    assert.equal(now.count, before.count + 1);
+    await waitForCount(before.count + 3);
     console.log(
-      "Verified enrollment, one encrypted mock delivery, owner decision, replay protection and unsubscribe. Checking expiry.",
+      "Verified two enrollments, isolated unsubscribe, encrypted delivery, custom decision and replay protection. Checking expiry.",
     );
     await delay(30500);
-    assert.equal((await answer(late, "clarify")).status, 410);
+    assert.equal(
+      (await answer(late, "custom", origin, customText)).status,
+      410,
+    );
+    assert.equal(
+      (
+        await post("/owner/push/unsubscribe", {
+          endpoint: secondDevice.endpoint,
+        })
+      ).status,
+      204,
+    );
     const final = await diag();
-    assert.equal(final.count, before.count + 1);
+    assert.equal(final.count, before.count + 3);
     assert.equal(final.subscribed, false);
     console.log(
       JSON.stringify({
         mode,
         origin,
-        simulatedDeliveries: 1,
+        simulatedDeliveries: 3,
+        simulatedDevices: 2,
         ttl: 0,
         lateDecision: 410,
         subscriptionRemoved: true,
@@ -227,8 +271,12 @@ async function test() {
       }),
     );
   } finally {
-    const cleared = await post("/owner/push/unsubscribe", { endpoint });
-    assert.equal(cleared.status, 204);
+    const cleared = await Promise.all(
+      devices.map(({ endpoint }) =>
+        post("/owner/push/unsubscribe", { endpoint }),
+      ),
+    );
+    for (const result of cleared) assert.equal(result.status, 204);
   }
 }
 try {

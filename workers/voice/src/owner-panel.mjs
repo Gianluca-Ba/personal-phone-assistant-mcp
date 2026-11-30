@@ -1,6 +1,10 @@
-import { ownerPanelEnabled } from "./owner-clarification.mjs";
+import {
+  OWNER_CUSTOM_MAX_LENGTH,
+  ownerPanelEnabled,
+} from "./owner-clarification.mjs";
 import { sameSecret } from "./security.mjs";
 
+export const OWNER_PANEL_FORM_MAX_BYTES = 4096;
 const route = /^\/owner\/calls\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/;
 const headers = {
   "Cache-Control": "no-store",
@@ -144,7 +148,7 @@ export async function routeOwnerPanel(request, env, session = null) {
       const part = await reader.read();
       if (part.done) break;
       size += part.value.length;
-      if (size > 256) {
+      if (size > OWNER_PANEL_FORM_MAX_BYTES) {
         void reader.cancel();
         return response("Modulo troppo lungo", 413);
       }
@@ -152,7 +156,27 @@ export async function routeOwnerPanel(request, env, session = null) {
     }
     if (callEnded(bridge)) return response("Chiamata terminata", 410);
     const data = new URLSearchParams(Buffer.concat(chunks).toString());
-    const status = gate.answer(match[1], data.get("nonce"), data.get("choice"));
+    const choice = data.get("choice");
+    const expectedFields =
+      choice === "custom"
+        ? ["nonce", "choice", "customText"]
+        : ["nonce", "choice"];
+    if (
+      data.size !== expectedFields.length ||
+      expectedFields.some((key) => data.getAll(key).length !== 1)
+    )
+      return response("Il modulo della risposta non è valido.", 400);
+    const status = gate.answer(
+      match[1],
+      data.get("nonce"),
+      choice,
+      data.get("customText"),
+    );
+    if (choice === "custom" && status === 400)
+      return response(
+        `La risposta non è valida. Torna alla domanda e inserisci un chiarimento entro ${OWNER_CUSTOM_MAX_LENGTH} caratteri.`,
+        400,
+      );
     if (status !== 200)
       return response("Questa scelta non è più disponibile.", status);
     return response(null, 303, { Location: url.pathname });
@@ -164,7 +188,14 @@ export async function routeOwnerPanel(request, env, session = null) {
   const content = gate.pending
     ? `<p>${q.title}</p><p>Rispondi entro <time datetime="${new Date(q.deadline).toISOString()}">${tokyoTime.format(q.deadline)} JST</time> (ora di Tokyo).</p>
     <form method="post" data-remaining-ms="${Math.max(0, q.deadline - bridge.now())}"><input type="hidden" name="nonce" value="${q.nonce}"><button name="choice" value="clarify">${q.clarifyLabel}</button>
-    <button name="choice" value="close">Concludi e lascia la questione aperta</button></form>`
+    <button name="choice" value="close">Concludi e lascia la questione aperta</button></form>
+    <form method="post" class="custom">
+      <input type="hidden" name="nonce" value="${q.nonce}"><input type="hidden" name="choice" value="custom">
+      <label for="custom-answer">La tua domanda per l’interlocutore</label>
+      <p id="custom-help">Chiedi un chiarimento sul compito già approvato. Evita dati personali. Massimo ${OWNER_CUSTOM_MAX_LENGTH} caratteri.</p>
+      <textarea id="custom-answer" name="customText" rows="3" maxlength="${OWNER_CUSTOM_MAX_LENGTH}" required autocomplete="off" aria-describedby="custom-help"></textarea>
+      <button type="submit">Invia la tua domanda</button>
+    </form>`
     : `<p>${!q ? "In ascolto di una domanda…" : state === "delivering" ? "Scelta inviata. In attesa della conferma del servizio vocale." : state === "expired" ? "Tempo scaduto. L’assistente concluderà la chiamata." : state === "provider_closed" ? "Il canale vocale ha chiuso la domanda. L’assistente concluderà la chiamata." : "Scelta registrata."}</p>`;
   const htmlHeaders = {
     "Content-Type": "text/html; charset=utf-8",
@@ -174,7 +205,7 @@ export async function routeOwnerPanel(request, env, session = null) {
   const nonce = crypto.randomUUID();
   return response(
     `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Decisione sulla chiamata</title>
-    <style>body{font:1rem/1.5 system-ui;margin:3rem auto;max-width:32rem;padding:0 1rem;color:#142936;background:#f8faf9}button{display:block;margin:1rem 0;padding:.7rem 1rem;font:inherit;cursor:pointer}code{overflow-wrap:anywhere}</style></head>
+    <style>body{font:1rem/1.5 system-ui;margin:3rem auto;max-width:32rem;padding:0 1rem;color:#142936;background:#f8faf9}button{display:block;margin:1rem 0;padding:.7rem 1rem;font:inherit;cursor:pointer}code{overflow-wrap:anywhere}.custom{border-top:1px solid #acbabd;padding-top:1rem}.custom label{font-weight:600}.custom p{margin:.35rem 0 .6rem}.custom textarea{box-sizing:border-box;width:100%;padding:.6rem;font:inherit;resize:vertical}button:focus-visible,textarea:focus-visible{outline:2px solid #0a5b52;outline-offset:2px}</style></head>
     <body><main><h1>Decisione sulla chiamata</h1><p>Richiesta <code>${match[1]}</code></p>
     <section id="decision" data-state="${state}" aria-live="polite">${content}</section>
     <noscript><p><a href="${url.pathname}">Aggiorna lo stato della chiamata</a></p></noscript>
@@ -182,6 +213,8 @@ export async function routeOwnerPanel(request, env, session = null) {
     200,
     {
       ...htmlHeaders,
+      // Same-origin navigational POSTs must carry the actual Origin in browsers.
+      "Referrer-Policy": "same-origin",
       "Content-Security-Policy":
         headers["Content-Security-Policy"] +
         "; connect-src 'self'; script-src 'nonce-" +

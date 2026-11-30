@@ -8,7 +8,7 @@ Il prototipo HTTPS è disponibile nel [pannello di staging](https://ppa-owner-pu
 
 1. Aprire in Safari su iPhone con iOS 16.4 o successivo l’indirizzo di staging che termina in `/owner/`. Per entrare usare l’utente `owner` e la password dedicata fornita localmente. Il login di produzione e le credenziali Apple sono separati da questo accesso.
 2. Dal menu Condividi scegliere **Aggiungi alla schermata Home**. Aprire la nuova icona. Il manifest usa `display: standalone`, un identificativo stabile e icone locali. L’app continua a funzionare come pannello anche senza il permesso notifiche.
-3. Toccare **Attiva su questo dispositivo** e consentire l’operazione nella finestra di iOS. La richiesta di iscrizione parte dal gesto dell’utente. La revoca nell’app rimuove l’iscrizione lato server e dal browser. La registrazione è riservata a un solo dispositivo per proprietario. Se si collega un secondo dispositivo, il precedente perde la possibilità di ricevere nuovi invii. Il primo non può revocare l’iscrizione del secondo.
+3. Toccare **Attiva su questo dispositivo** e consentire l’operazione nella finestra di iOS. Ripetere l’operazione sugli altri dispositivi, fino a un massimo di cinque. **Disattiva su questo dispositivo** rimuove soltanto l’iscrizione del dispositivo in uso. Ogni avviso può aprire la stessa domanda. Il pannello accetta una sola risposta, anche in caso di invii contemporanei.
 4. Nello staging pubblicato, **Prova una domanda simulata** avvia soltanto un esempio sintetico tramite POST autenticato. Il trasporto registrato sul Worker simula la consegna e impedisce ogni contatto con APNs. Una lettura della pagina o il tocco di un vecchio avviso non crea mai una domanda.
 
 ## Scadenza e schermata di blocco
@@ -25,10 +25,11 @@ Per ripetere la prova con dispositivi e chiamate simulati, dalla cartella del pr
 npx vitest run tests/owner-call-budget.test.ts tests/owner-push-{delivery,flow,ui}.test.ts
 node scripts/verify-owner-push-staging.mjs --local
 node tests/owner-push-browser.mjs
+node tests/owner-panel-browser.mjs
 node scripts/verify-owner-push-staging.mjs --https
 ```
 
-Il 30 novembre 2026 su entrambe le istanze la registrazione sintetica ha prodotto un solo messaggio cifrato con TTL zero. Il form ha risposto con 303 alla prima scelta, 409 alla sua ripetizione, 403 al tentativo da un’altra origine e 410 alla scelta dopo la scadenza. La verifica ha rimosso la propria iscrizione. In Chromium sul dominio pubblicato sono stati verificati accesso al pannello, manifest standalone e service worker limitato a `/owner/`. I test browser locali coprono anche il tocco della notifica simulata e il percorso Home in WebKit con iPhone emulato.
+La verifica ripetibile iscrive due dispositivi sintetici, attende un messaggio cifrato con TTL zero per ciascuno, revoca il primo e verifica che il secondo resti iscritto. Il form accetta la prima scelta personalizzata con 303, respinge una seconda scelta con 409, un tentativo da un’altra origine con 403 e una scelta dopo la scadenza con 410. La sonda cancella le iscrizioni che ha creato. I test browser locali coprono il tocco della notifica simulata e il percorso Home in WebKit con iPhone emulato.
 
 Per controllare versione e binding dell’installazione eseguire `node scripts/deploy-owner-push-staging.mjs --status`. Per ritirare il prototipo eseguire `node scripts/deploy-owner-push-staging.mjs --remove`: lo script verifica prima l’identità del Worker dedicato e poi la rimozione dei suoi namespace. I file con le credenziali locali rimangono nel profilo del proprietario.
 
@@ -36,4 +37,4 @@ Le iscrizioni sono cifrate prima di essere scritte nel Durable Object di staging
 
 Il Worker di staging utilizza solo sessioni sintetiche e il trasporto simulato. L’adattatore opzionale `staging/apple-device-pilot.mjs` è destinato a una futura prova autorizzata: l’entrypoint pubblico risponde 404. Il solo entrypoint privato `AppleDevicePilot` accetta un pacchetto Web Push cifrato per l’host Apple previsto, con TTL nullo e senza redirect. Non è pubblicato o collegato allo staging simulato. Il registro richiede modalità pilota e binding privato espliciti per inviare a un dispositivo; la modalità simulata non può ripiegare sulla rete.
 
-Per la singola prova fisica, concordare con Gianluca il momento, abilitare il binding pilota esclusivamente sulla copia con chiamate sintetiche e con osservabilità HTTP grezza disattivata, quindi registrare il suo iPhone dalla Home. Su un’unica domanda sintetica verificare ricezione a schermo bloccato, testo generico e accesso autenticato al pannello corretto dopo il tocco. Il registro riserva un solo tentativo per il pilota. Tornare al trasporto simulato e revocare l’iscrizione di collaudo. Non occorrono chiamate telefoniche. La prova inbound dell’inoltro Rakuten su mancata risposta verso Telnyx è un collaudo distinto.
+Per la singola prova fisica, concordare con Gianluca il momento e abilitare il binding pilota esclusivamente su una copia sintetica separata con osservabilità HTTP grezza disattivata. Registrare dalla Home l’unico iPhone del collaudo. Su una domanda sintetica verificare ricezione a schermo bloccato, testo generico e accesso autenticato al pannello corretto dopo il tocco. Il registro riserva un solo tentativo per il pilota. Tornare al trasporto simulato e revocare l’iscrizione di collaudo. Non occorrono chiamate telefoniche. La prova inbound dell’inoltro Rakuten su mancata risposta verso Telnyx è un collaudo distinto.

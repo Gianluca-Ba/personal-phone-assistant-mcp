@@ -287,16 +287,17 @@ it.each([404, 410])(
     });
   },
 );
-it("replaces one device without letting a stale unsubscribe or provider response erase its replacement", async () => {
+it("revokes only the endpoint selected by the owner or rejected by the provider", async () => {
   const h = harness(),
     d = makeDevice().subscription,
     other = makeDevice().subscription;
   await h.api("/subscription", "PUT", d);
+  await h.api("/subscription", "PUT", other);
   h.mock.mockImplementationOnce(async () => {
-    await h.api("/subscription", "PUT", other);
     return new Response(null, { status: 410 });
   });
-  await h.api("/notify", "POST", h.event());
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(202);
+  expect(h.mock).toHaveBeenCalledTimes(2);
   await h.api("/subscription", "DELETE", { endpoint: d.endpoint });
   for (const [endpoint, subscribed] of [
     [d.endpoint, false],
@@ -310,6 +311,115 @@ it("replaces one device without letting a stale unsubscribe or provider response
   expect(await (await h.api("/subscription", "GET")).json()).toEqual({
     subscribed: false,
   });
+});
+it("keeps a refreshed subscription when a provider refusal for its previous revision arrives", async () => {
+  const h = harness(),
+    first = makeDevice(),
+    refreshed = makeDevice();
+  refreshed.subscription.endpoint = first.subscription.endpoint;
+  await h.api("/subscription", "PUT", first.subscription);
+  h.mock.mockImplementationOnce(async () => {
+    expect(
+      (await h.api("/subscription", "PUT", refreshed.subscription)).status,
+    ).toBe(204);
+    return new Response(null, { status: 410 });
+  });
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(503);
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(202);
+  expect(h.sent).toHaveLength(1);
+  expect((await readPush(h.sent[0], refreshed)).type).toBe(
+    "owner-clarification",
+  );
+});
+it("preserves a legacy sealed row when enrolling a new device and encrypts one packet for each", async () => {
+  const h = harness(),
+    first = makeDevice(),
+    second = makeDevice(),
+    ev = h.event();
+  expect((await h.api("/subscription", "PUT", first.subscription)).status).toBe(
+    204,
+  );
+  // The original registry stored exactly this envelope, without an array.
+  const [legacy] = await h.store.get("device");
+  await h.store.put("device", legacy);
+  h.restart();
+  expect(
+    (await h.api("/subscription", "PUT", second.subscription)).status,
+  ).toBe(204);
+  const statuses = await Promise.all(
+    [ev, ev, ev].map(async (e) => (await h.api("/notify", "POST", e)).status),
+  );
+  expect(statuses.sort()).toEqual([202, 204, 204]);
+  expect(h.sent).toHaveLength(2);
+  const content = {
+    type: "owner-clarification",
+    requestId: ev.requestId,
+    deadline: ev.expiresAt,
+  };
+  expect(await readPush(h.sent[0], first)).toEqual(content);
+  expect(await readPush(h.sent[1], second)).toEqual(content);
+  expect(h.check).toHaveBeenCalledTimes(2);
+  h.restart();
+  expect((await h.api("/notify", "POST", ev)).status).toBe(204);
+  expect(h.sent).toHaveLength(2);
+});
+it("enforces the five-device limit even under concurrent enrollment", async () => {
+  const h = harness(),
+    devices = Array.from({ length: 6 }, () => makeDevice().subscription);
+  const statuses = await Promise.all(
+    devices.map(async (d) => (await h.api("/subscription", "PUT", d)).status),
+  );
+  expect(statuses.filter((c) => c === 204)).toHaveLength(5);
+  expect(statuses.filter((c) => c === 409)).toHaveLength(1);
+  const accepted = devices[statuses.indexOf(204)];
+  const denied = devices[statuses.indexOf(409)];
+  expect((await h.api("/subscription", "PUT", accepted)).status).toBe(204);
+  expect(
+    (await h.api("/subscription", "DELETE", { endpoint: accepted.endpoint }))
+      .status,
+  ).toBe(204);
+  expect((await h.api("/subscription", "PUT", denied)).status).toBe(204);
+});
+it("does not count expired subscriptions towards the limit or deliver to them", async () => {
+  const h = harness(),
+    expired = makeDevice().subscription;
+  await h.api("/subscription", "PUT", {
+    ...expired,
+    expirationTime: h.now() + 1,
+  });
+  for (let i = 0; i < 4; i++) {
+    expect(
+      (await h.api("/subscription", "PUT", makeDevice().subscription)).status,
+    ).toBe(204);
+  }
+  h.advance(1);
+  expect(
+    (await h.api("/subscription", "PUT", makeDevice().subscription)).status,
+  ).toBe(204);
+  expect(
+    await (
+      await h.api("/subscription/status", "POST", {
+        endpoint: expired.endpoint,
+      })
+    ).json(),
+  ).toEqual({ subscribed: false });
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(202);
+  expect(h.sent).toHaveLength(5);
+});
+it("checks the live call again before sending to a second device", async () => {
+  const h = harness(),
+    first = makeDevice(),
+    second = makeDevice(),
+    ev = h.event();
+  await h.api("/subscription", "PUT", first.subscription);
+  await h.api("/subscription", "PUT", second.subscription);
+  h.check
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(new Response(null, { status: 410 }));
+  expect((await h.api("/notify", "POST", ev)).status).toBe(202);
+  expect(h.check).toHaveBeenCalledTimes(2);
+  expect(h.sent).toHaveLength(1);
+  expect((await readPush(h.sent[0], first)).requestId).toBe(ev.requestId);
 });
 it("consumes duplicate events concurrently and across a new instance even after a transport failure", async () => {
   const h = harness(),
@@ -382,6 +492,26 @@ it("the explicitly bound future pilot permits at most one dispatch across restar
   expect(pilot).toHaveBeenCalledTimes(1);
   expect(h.mock).not.toHaveBeenCalled();
 });
+it("the one-shot physical pilot refuses to choose among multiple enrolled devices", async () => {
+  const h = harness(),
+    first = makeDevice(),
+    second = makeDevice();
+  await h.api("/subscription", "PUT", first.subscription);
+  await h.api("/subscription", "PUT", second.subscription);
+  h.env.OWNER_PUSH_TRANSPORT = "apple-device-pilot";
+  const pilot = vi.fn(async (request: Request) => {
+    expect(request.url).toBe(second.subscription.endpoint);
+    return new Response(null, { status: 201 });
+  });
+  h.env.OWNER_PUSH_APPLE_PILOT = { fetch: pilot };
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(409);
+  expect(pilot).not.toHaveBeenCalled();
+  await h.api("/subscription", "DELETE", {
+    endpoint: first.subscription.endpoint,
+  });
+  expect((await h.api("/notify", "POST", h.event())).status).toBe(202);
+  expect(pilot).toHaveBeenCalledTimes(1);
+});
 
 it("a definitively cancelled decision preserves the single future pilot attempt", async () => {
   const h = harness();
@@ -396,8 +526,9 @@ it("a definitively cancelled decision preserves the single future pilot attempt"
   expect(pilot).toHaveBeenCalledTimes(1);
 });
 it("an ambiguous pilot dispatch remains consumed across replacement and restart", async () => {
-  const h = harness();
-  await h.api("/subscription", "PUT", makeDevice().subscription);
+  const h = harness(),
+    old = makeDevice().subscription;
+  await h.api("/subscription", "PUT", old);
   h.env.OWNER_PUSH_TRANSPORT = "apple-device-pilot";
   const pilot = vi.fn(async () => {
     throw Error("mock transport failure");
@@ -405,6 +536,7 @@ it("an ambiguous pilot dispatch remains consumed across replacement and restart"
   h.env.OWNER_PUSH_APPLE_PILOT = { fetch: pilot };
   expect((await h.api("/notify", "POST", h.event())).status).toBe(503);
   h.restart();
+  await h.api("/subscription", "DELETE", { endpoint: old.endpoint });
   await h.api("/subscription", "PUT", makeDevice().subscription);
   expect((await h.api("/notify", "POST", h.event())).status).toBe(204);
   expect(pilot).toHaveBeenCalledTimes(1);

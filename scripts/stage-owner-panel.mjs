@@ -3,6 +3,7 @@
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { OWNER_PANEL_FORM_MAX_BYTES } from "../workers/voice/src/owner-panel.mjs";
 import { syntheticOwnerCall } from "./owner-panel-fixture.mjs";
 export { syntheticOwnerCall };
 
@@ -27,7 +28,7 @@ async function demo() {
         let size = 0;
         for await (const part of req) {
           size += part.length;
-          if (size > 256) {
+          if (size > OWNER_PANEL_FORM_MAX_BYTES) {
             res.writeHead(413).end();
             return;
           }

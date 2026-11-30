@@ -11,11 +11,13 @@ import { ownerPushAsset } from "../workers/voice/src/owner-push-ui.mjs";
 const { chromium, webkit, devices } = createRequire(import.meta.url)(
   process.env.OWNER_PLAYWRIGHT || process.env.OAUTH_PLAYWRIGHT || "playwright",
 );
-const endpoint = "https://web.push.apple.com/local-synthetic-only";
+const desktopEndpoint = "https://web.push.apple.com/local-desktop";
+const iphoneEndpoint = "https://web.push.apple.com/local-iphone";
 const key = createECDH("prime256v1").generateKeys().toString("base64url");
 const demoPath = "/owner/calls/" + randomUUID();
 const password = randomUUID();
-let subscribed = false;
+const enrolled = new Set();
+let nextDemoStatus;
 const calls = [];
 const server = createServer(async (req, res) => {
   try {
@@ -55,21 +57,32 @@ const server = createServer(async (req, res) => {
         body = { publicKey: key, simulated: true, demoUrl: "/owner/push/demo" };
         break;
       case "/owner/push/subscribe":
-        assert.equal(data.subscription.endpoint, endpoint);
-        subscribed = true;
-        body = { subscribed };
-        break;
+        assert.ok(
+          [desktopEndpoint, iphoneEndpoint].includes(
+            data.subscription.endpoint,
+          ),
+        );
+        if (enrolled.size >= 5 && !enrolled.has(data.subscription.endpoint)) {
+          res.writeHead(409).end();
+          return;
+        }
+        enrolled.add(data.subscription.endpoint);
+        res.writeHead(204).end();
+        return;
       case "/owner/push/status":
-        assert.equal(data.endpoint, endpoint);
-        body = { subscribed };
+        body = { subscribed: enrolled.has(data.endpoint) };
         break;
       case "/owner/push/unsubscribe":
-        assert.equal(data.endpoint, endpoint);
-        subscribed = false;
-        body = { subscribed };
-        break;
+        enrolled.delete(data.endpoint);
+        res.writeHead(204).end();
+        return;
       case "/owner/push/demo":
         assert.deepEqual(data, {});
+        if (nextDemoStatus) {
+          res.writeHead(nextDemoStatus).end();
+          nextDemoStatus = undefined;
+          return;
+        }
         body = { panelUrl: demoPath };
         break;
       default:
@@ -142,7 +155,7 @@ async function desktop() {
           },
         );
       },
-      { endpoint },
+      { endpoint: desktopEndpoint },
     );
     context.setDefaultTimeout(6000);
     const page = await context.newPage();
@@ -167,18 +180,18 @@ async function desktop() {
     });
     await disable.waitFor();
     assert.equal(await page.evaluate(() => window.pushFixture.gesture), true);
-    assert.equal(subscribed, true);
+    assert.ok(enrolled.has(desktopEndpoint));
     await page.screenshot({
       path: path.join(screenshotDirectory, "desktop.png"),
     });
     await disable.click();
     await enable.waitFor();
-    assert.equal(subscribed, false);
+    assert.equal(enrolled.has(desktopEndpoint), false);
     assert.equal(await page.evaluate(() => window.pushFixture.revoked), 1);
-    // Subscribe again, then simulate server-side replacement by another phone.
+    // Subscribe again, then simulate a server-side revocation of this device.
     await enable.click();
     await disable.waitFor();
-    subscribed = false;
+    enrolled.delete(desktopEndpoint);
     await page.reload();
     await enable.waitFor();
     assert.ok(
@@ -249,13 +262,30 @@ async function desktop() {
     const demo = page.getByRole("button", {
       name: "Prova una domanda simulata",
     });
+    nextDemoStatus = 403;
+    await demo.click();
+    await page
+      .getByText(
+        "Il pannello ha rifiutato la richiesta. Ricarica questa pagina e riprova.",
+      )
+      .waitFor();
+    assert.equal(page.url(), origin + "/owner/");
+    await page
+      .getByText(
+        "Avvisi disattivati. Puoi attivarli anche su altri dispositivi.",
+      )
+      .waitFor();
     await demo.click();
     await page.waitForURL(origin + demoPath);
     assert.equal(
       calls.filter(([m, p]) => m === "POST" && p === "/owner/push/demo").length,
-      1,
+      2,
     );
     assert.deepEqual(errors, []);
+    // Keep this device enrolled when a second browser joins.
+    await page.goto(origin + "/owner/");
+    await enable.click();
+    await disable.waitFor();
   } finally {
     await browser.close();
   }
@@ -315,18 +345,23 @@ async function iphone() {
           configurable: true,
           value: class {},
         });
+        let localSubscription = null;
         const registration = {
           scope: location.origin + "/owner/",
           pushManager: {
-            getSubscription: async () => null,
+            getSubscription: async () => localSubscription,
             subscribe: async () => {
               if (!navigator.userActivation.isActive)
                 throw Error("No direct gesture");
-              return {
+              localSubscription = {
                 endpoint,
                 toJSON: () => ({ endpoint, keys: {} }),
-                unsubscribe: async () => true,
+                unsubscribe: async () => {
+                  localSubscription = null;
+                  return true;
+                },
               };
+              return localSubscription;
             },
           },
         };
@@ -338,9 +373,11 @@ async function iphone() {
           },
         });
       },
-      { endpoint },
+      { endpoint: iphoneEndpoint },
     );
     await page.reload();
+    for (let i = 1; i <= 4; i++)
+      enrolled.add("https://web.push.apple.com/local-extra-" + i);
     await page
       .getByRole("button", {
         name: "Attiva su questo dispositivo",
@@ -348,12 +385,21 @@ async function iphone() {
       })
       .tap();
     await page
+      .getByText(
+        "Hai raggiunto il limite di dispositivi. Disattiva gli avvisi su uno dei dispositivi collegati e riprova.",
+      )
+      .waitFor();
+    assert.equal(enrolled.has(iphoneEndpoint), false);
+    for (let i = 1; i <= 4; i++)
+      enrolled.delete("https://web.push.apple.com/local-extra-" + i);
+    await page.getByRole("button", { name: "Riprova l’attivazione" }).tap();
+    await page
       .getByRole("button", {
         name: "Disattiva su questo dispositivo",
         exact: true,
       })
       .waitFor();
-    assert.equal(subscribed, true);
+    assert.deepEqual([...enrolled], [desktopEndpoint, iphoneEndpoint]);
     await page.screenshot({
       path: path.join(screenshotDirectory, "iphone-enrolled.png"),
     });
@@ -369,7 +415,7 @@ async function iphone() {
         exact: true,
       })
       .waitFor();
-    assert.equal(subscribed, false);
+    assert.deepEqual([...enrolled], [desktopEndpoint]);
   } finally {
     await browser.close();
   }
@@ -381,9 +427,9 @@ try {
   console.log(
     JSON.stringify({
       chromium:
-        "opt-in, revoke, same-device status, staged demo, synthetic push and tap verified",
+        "opt-in, revoke, same-device status, demo error and retry, synthetic push and tap verified",
       webkit:
-        "iPhone Home installation guidance, emulated standalone tap enrollment and revocation verified",
+        "iPhone Home installation guidance, concurrent enrollments, capacity handling and independent revocation verified",
       actualPushes: 0,
       realCalls: 0,
     }),

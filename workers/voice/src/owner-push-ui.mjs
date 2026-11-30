@@ -40,7 +40,7 @@ small{display:block;font-size:.9rem;line-height:1.55;color:#465c57;margin-top:1r
 <p id="install" hidden>Su iPhone o iPad con iOS 16.4 o successivo, apri Condividi, scegli «Aggiungi alla schermata Home» e avvia Assistente dalla nuova icona.</p>
 <noscript><p>Attiva JavaScript per gestire le notifiche di questo dispositivo.</p></noscript></section>
 <small id="simulation" hidden>Ambiente di prova. Gli invii sono simulati sul server. Il dispositivo può chiedere il permesso di ricevere notifiche.</small>
-<button type="button" id="demo" hidden>Prova una domanda simulata</button></main></body></html>`;
+<button type="button" id="demo" hidden>Prova una domanda simulata</button><p id="demo-status" role="status" hidden></p></main></body></html>`;
 
 // Served as first-party JavaScript so the authenticated page needs no inline script.
 const app = String.raw`"use strict";
@@ -49,6 +49,7 @@ const action = document.getElementById("action");
 const install = document.getElementById("install");
 let registration, subscription, serverKey, operation;
 const demo = document.getElementById("demo");
+const demoStatus = document.getElementById("demo-status");
 const panelPath = /^\/owner\/calls\/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/;
 function display(message, label, next) {
   state.textContent = message;
@@ -66,7 +67,11 @@ async function api(path, data) {
       body: JSON.stringify(data),
     });
   const response = await fetch("/owner/push/" + path, options);
-  if (!response.ok) throw Error(response.status === 401 ? "login" : "request");
+  if (!response.ok) {
+    const error = Error("request");
+    error.status = response.status;
+    throw error;
+  }
   return response;
 }
 function getKey(encoded) {
@@ -97,14 +102,14 @@ function unsupportedDevice() {
   );
 }
 function active() {
-  display("Avvisi attivi.", "Disattiva su questo dispositivo", disable);
+  display("Avvisi attivi su questo dispositivo.", "Disattiva su questo dispositivo", disable);
 }
 function inactive() {
   const blocked = localBlock();
   if (blocked) display(blocked, "Verifica di nuovo", init);
   else
     display(
-      "Avvisi disattivati. L’attivazione qui sostituisce il dispositivo iscritto in precedenza.",
+      "Avvisi disattivati. Puoi attivarli anche su altri dispositivi.",
       "Attiva su questo dispositivo",
       enable,
     );
@@ -123,7 +128,17 @@ async function enable() {
     unsupportedDevice();
     return;
   }
-  await api("subscribe", { subscription: subscription.toJSON() });
+  try {
+    await api("subscribe", { subscription: subscription.toJSON() });
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    display(
+      "Hai raggiunto il limite di dispositivi. Disattiva gli avvisi su uno dei dispositivi collegati e riprova.",
+      "Riprova l’attivazione",
+      enable,
+    );
+    return;
+  }
   active();
 }
 async function disable() {
@@ -212,7 +227,7 @@ async function init() {
   }
 }
 function failure(error) {
-  if (error?.message === "login") {
+  if (error?.status === 401) {
     display("Accedi di nuovo per gestire gli avvisi.", "Riapri il pannello", () =>
       location.reload(),
     );
@@ -237,13 +252,20 @@ action.addEventListener("click", async () => {
 demo.addEventListener("click", async () => {
   if (demo.disabled || demo.hidden) return;
   demo.disabled = true;
+  demoStatus.hidden = false;
+  demoStatus.textContent = "Apertura della domanda…";
   try {
     const data = await (await api("demo", {})).json();
     if (typeof data.panelUrl !== "string" || !panelPath.test(data.panelUrl))
       throw Error("panel");
     location.assign(data.panelUrl);
-  } catch {
-    state.textContent = "Impossibile aprire la prova. Puoi riprovare.";
+  } catch (error) {
+    demoStatus.textContent =
+      error?.status === 401
+        ? "L’accesso è scaduto. Ricarica il pannello, accedi e riprova."
+        : error?.status === 403
+          ? "Il pannello ha rifiutato la richiesta. Ricarica questa pagina e riprova."
+          : "Impossibile aprire la prova. Puoi riprovare.";
   } finally {
     demo.disabled = false;
   }

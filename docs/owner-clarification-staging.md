@@ -1,6 +1,6 @@
 # Una domanda durante una chiamata
 
-Il proprietario apre il pannello della singola chiamata e lo tiene visibile. Il pannello si aggiorna ogni tre secondi in attesa di una domanda. L’assistente può chiedere una volta se chiarire un costo, un’alternativa o una risposta ambigua. Il pannello offre due scelte: chiedere all’interlocutore il chiarimento specifico oppure concludere lasciando aperta la questione. La scelta non può autorizzare acquisti, divulgare dati o estendere il compito. In assenza di risposta entro 30 secondi il controllore richiede la chiusura rispettando il turno di parola e le protezioni sull’attesa.
+Il proprietario apre il pannello della singola chiamata. L’assistente può chiedere una volta se chiarire un costo, un’alternativa o una risposta ambigua. Nel pannello il proprietario può usare il chiarimento proposto, scrivere una domanda personalizzata di massimo 240 caratteri o concludere lasciando aperta la questione. Il server accetta la prima scelta valida tra tutti i dispositivi. Il testo personalizzato è inviato al servizio vocale come domanda proposta e resta soggetto al compito già autorizzato. In assenza di risposta entro 30 secondi il controllore richiede la chiusura rispettando il turno di parola e le protezioni sull’attesa.
 
 Su iPhone il prototipo HTTPS può anche aprire il pannello della singola domanda da un avviso. [Web app e notifiche di staging](notifiche-owner-staging.md)
 
