@@ -1,0 +1,321 @@
+import { ownerIcons } from "./owner-push-icons.mjs";
+
+const base = "/owner/";
+const manifest = {
+  id: base,
+  name: "Assistente telefonico",
+  short_name: "Assistente",
+  lang: "it",
+  start_url: base,
+  scope: base,
+  display: "standalone",
+  background_color: "#f8f7f3",
+  theme_color: "#0a5b52",
+  icons: [192, 512].map((size) => ({
+    src: base + "icon-" + size + ".png",
+    sizes: size + "x" + size,
+    type: "image/png",
+    purpose: "any maskable",
+  })),
+};
+const page = `<!doctype html>
+<html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a5b52"><link rel="manifest" crossorigin="use-credentials" href="/owner/manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="/owner/icon-180.png"><link rel="icon" href="/owner/icon-192.png">
+<title>Avvisi personali · Assistente telefonico</title>
+<style>
+:root{font-family:"DM Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#192f2d;background:#f8f7f3;color-scheme:light}
+*{box-sizing:border-box}body{margin:0;padding:clamp(1.25rem,5vw,3rem);padding-top:max(env(safe-area-inset-top),clamp(1.25rem,5vw,3rem))}
+main{max-width:34rem;margin:clamp(1rem,7vh,5rem) auto}.brand{display:flex;align-items:center;gap:.65rem;color:#0a5b52;font-weight:700;font-size:1rem}.brand img{width:2.1rem;height:2.1rem;border-radius:.65rem}
+h1{font-size:clamp(2.25rem,7.6vw,3.5rem);line-height:1.06;letter-spacing:-.05em;margin:2.1rem 0 1rem}p{font-size:1rem;line-height:1.55;margin:0 0 1rem}
+section{border-block:1px solid #cfd9d3;padding:1.4rem 0;margin:1.65rem 0}.label{font-weight:700;margin-bottom:.35rem}button{width:100%;font:inherit;font-weight:700;padding:1rem;border:0;border-radius:.65rem;background:#0a5b52;color:white;min-height:48px;cursor:pointer}button:disabled{opacity:.65}
+button:focus-visible,a:focus-visible{outline:3px solid #b66423;outline-offset:3px}#demo{color:#07574e;background:transparent;border:1px solid #88a39b;margin:1rem 0;font-weight:600}[hidden]{display:none!important}
+small{display:block;font-size:.9rem;line-height:1.55;color:#465c57;margin-top:1rem}
+</style>
+<script src="/owner/app.js" defer></script></head><body><main>
+<div class="brand"><img src="/owner/icon-192.png" alt="">Assistente telefonico</div><h1>Avvisi delle chiamate</h1>
+<p>Ricevi un avviso su questo dispositivo quando l’assistente ha bisogno di una tua scelta durante una telefonata.</p>
+<section aria-labelledby="device"><p class="label" id="device">Questo dispositivo</p>
+<p id="state" aria-live="polite" role="status">Verifica delle notifiche in corso…</p><button type="button" id="action" hidden></button>
+<p id="install" hidden>Su iPhone o iPad con iOS 16.4 o successivo, apri Condividi, scegli «Aggiungi alla schermata Home» e avvia Assistente dalla nuova icona.</p>
+<noscript><p>Attiva JavaScript per gestire le notifiche di questo dispositivo.</p></noscript></section>
+<small id="simulation" hidden>Ambiente di prova. Gli invii sono simulati sul server. Il dispositivo può chiedere il permesso di ricevere notifiche.</small>
+<button type="button" id="demo" hidden>Prova una domanda simulata</button></main></body></html>`;
+
+// Served as first-party JavaScript so the authenticated page needs no inline script.
+const app = String.raw`"use strict";
+const state = document.getElementById("state");
+const action = document.getElementById("action");
+const install = document.getElementById("install");
+let registration, subscription, serverKey, operation;
+const demo = document.getElementById("demo");
+const panelPath = /^\/owner\/calls\/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/;
+function display(message, label, next) {
+  state.textContent = message;
+  operation = next;
+  action.hidden = !label;
+  action.disabled = false;
+  action.textContent = label || "";
+}
+async function api(path, data) {
+  const options = { credentials: "same-origin", redirect: "error", cache: "no-store" };
+  if (data !== undefined)
+    Object.assign(options, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+  const response = await fetch("/owner/push/" + path, options);
+  if (!response.ok) throw Error(response.status === 401 ? "login" : "request");
+  return response;
+}
+function getKey(encoded) {
+  if (typeof encoded !== "string" || !/^[A-Za-z0-9_-]{87}$/.test(encoded))
+    throw Error("key");
+  const bytes = Uint8Array.from(
+    atob(encoded.replace(/-/g, "+").replace(/_/g, "/") + "="),
+    (c) => c.charCodeAt(0),
+  );
+  if (bytes.length !== 65 || bytes[0] !== 4) throw Error("key");
+  return bytes;
+}
+function localBlock() {
+  return Notification.permission === "denied"
+    ? "Le notifiche sono bloccate. Puoi riattivarle nelle impostazioni di notifica del dispositivo."
+    : null;
+}
+function appleSubscription(sub) {
+  try {
+    return new URL(sub.endpoint).origin === "https://web.push.apple.com";
+  } catch {
+    return false;
+  }
+}
+function unsupportedDevice() {
+  display(
+    "Il collaudo usa le notifiche di Apple. Su iPhone apri Assistente dalla schermata Home.",
+  );
+}
+function active() {
+  display("Avvisi attivi.", "Disattiva su questo dispositivo", disable);
+}
+function inactive() {
+  const blocked = localBlock();
+  if (blocked) display(blocked, "Verifica di nuovo", init);
+  else
+    display(
+      "Avvisi disattivati. L’attivazione qui sostituisce il dispositivo iscritto in precedenza.",
+      "Attiva su questo dispositivo",
+      enable,
+    );
+}
+async function enable() {
+  // The permission request must happen in this very button gesture on iOS.
+  // Nothing asynchronous precedes subscribe when a subscription is needed.
+  if (!subscription)
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: serverKey,
+    });
+  if (!appleSubscription(subscription)) {
+    await subscription.unsubscribe();
+    subscription = null;
+    unsupportedDevice();
+    return;
+  }
+  await api("subscribe", { subscription: subscription.toJSON() });
+  active();
+}
+async function disable() {
+  if (subscription) {
+    await api("unsubscribe", { endpoint: subscription.endpoint });
+    if (!(await subscription.unsubscribe())) {
+      subscription = await registration.pushManager.getSubscription();
+      if (subscription) {
+        display(
+          "Il server ha sospeso gli avvisi. Completa la disattivazione sul dispositivo.",
+          "Completa disattivazione",
+          disable,
+        );
+        return;
+      }
+    }
+  }
+  subscription = null;
+  inactive();
+}
+async function init() {
+  display("Verifica delle notifiche in corso…");
+  install.hidden = true;
+  demo.hidden = true;
+  try {
+    const config = await (await api("config")).json();
+    document.getElementById("simulation").hidden = config.simulated !== true;
+    demo.hidden = config.demoUrl !== "/owner/push/demo";
+    demo.textContent =
+      config.simulated === false
+        ? "Prova un avviso sul mio iPhone"
+        : "Prova una domanda simulata";
+    const appleMobile =
+      /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (
+      appleMobile &&
+      !(navigator.standalone === true || matchMedia("(display-mode: standalone)").matches)
+    ) {
+      display("Apri l’app dalla schermata Home per attivare gli avvisi.");
+      install.hidden = false;
+      return;
+    }
+    if (
+      !window.isSecureContext ||
+      !("serviceWorker" in navigator) ||
+      !("PushManager" in window) ||
+      !("Notification" in window)
+    ) {
+      display("Questo browser non supporta le notifiche web in questa modalità.");
+      return;
+    }
+    serverKey = getKey(config.publicKey);
+    await navigator.serviceWorker.register("/owner/sw.js", {
+      scope: "/owner/",
+      updateViaCache: "none",
+    });
+    registration = await navigator.serviceWorker.ready;
+    if (registration.scope !== location.origin + "/owner/") throw Error("scope");
+    subscription = await registration.pushManager.getSubscription();
+    if (subscription && !appleSubscription(subscription)) {
+      unsupportedDevice();
+      return;
+    }
+    const previousKey = subscription?.options?.applicationServerKey;
+    if (
+      previousKey &&
+      !serverKey.every((byte, index) => byte === new Uint8Array(previousKey)[index])
+    ) {
+      display(
+        "Questo dispositivo ha una vecchia iscrizione. Rimuovila prima di riattivare gli avvisi.",
+        "Rimuovi la vecchia iscrizione",
+        disable,
+      );
+      return;
+    }
+    if (
+      subscription &&
+      (await (await api("status", { endpoint: subscription.endpoint })).json())
+        .subscribed === true
+    )
+      active();
+    else inactive();
+  } catch (e) {
+    failure(e);
+  }
+}
+function failure(error) {
+  if (error?.message === "login") {
+    display("Accedi di nuovo per gestire gli avvisi.", "Riapri il pannello", () =>
+      location.reload(),
+    );
+    return;
+  }
+  if (error?.name === "NotAllowedError") {
+    inactive();
+    return;
+  }
+  display("Impossibile verificare le impostazioni degli avvisi.", "Riprova", init);
+}
+action.addEventListener("click", async () => {
+  if (!operation || action.disabled) return;
+  const op = operation;
+  action.disabled = true;
+  try {
+    await op();
+  } catch (e) {
+    failure(e);
+  }
+});
+demo.addEventListener("click", async () => {
+  if (demo.disabled || demo.hidden) return;
+  demo.disabled = true;
+  try {
+    const data = await (await api("demo", {})).json();
+    if (typeof data.panelUrl !== "string" || !panelPath.test(data.panelUrl))
+      throw Error("panel");
+    location.assign(data.panelUrl);
+  } catch {
+    state.textContent = "Impossibile aprire la prova. Puoi riprovare.";
+  } finally {
+    demo.disabled = false;
+  }
+});
+void init();`;
+
+const serviceWorker = String.raw`"use strict";
+function canonical(data) {
+  if (
+    data?.type !== "owner-clarification" ||
+    typeof data.requestId !== "string" ||
+    !/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(data.requestId) ||
+    !Number.isSafeInteger(data.deadline) ||
+    data.deadline <= 0
+  )
+    return null;
+  return {
+    type: "owner-clarification",
+    requestId: data.requestId,
+    deadline: data.deadline,
+  };
+}
+self.addEventListener("push", (event) => {
+  let data = null;
+  try {
+    data = canonical(event.data?.json());
+  } catch {}
+  // Safari requires a user-visible notification for every received push.
+  // Only the authenticated page can establish whether a choice remains open.
+  event.waitUntil(
+    self.registration.showNotification("Pannello privato", {
+      body: "Apri il pannello per verificare lo stato.",
+      icon: "/owner/icon-192.png",
+      data,
+    }),
+  );
+});
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const call = canonical(event.notification.data);
+  // Opening the canonical authenticated page rechecks the authoritative clock, including after late OS delivery.
+  const path = call ? "/owner/calls/" + call.requestId : "/owner/";
+  event.waitUntil(self.clients.openWindow(new URL(path, self.location.origin).href));
+});`;
+
+export function ownerPushAsset(pathname) {
+  const privacy = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy":
+      "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  };
+  function respond(body, type, extra = {}) {
+    return new Response(body, {
+      headers: { ...privacy, "Content-Type": type, ...extra },
+    });
+  }
+  if (pathname === "/owner/") return respond(page, "text/html; charset=utf-8");
+  if (pathname === "/owner/manifest.webmanifest")
+    return respond(
+      JSON.stringify(manifest),
+      "application/manifest+json; charset=utf-8",
+    );
+  if (pathname === "/owner/app.js")
+    return respond(app, "text/javascript; charset=utf-8");
+  if (pathname === "/owner/sw.js")
+    return respond(serviceWorker, "text/javascript; charset=utf-8", {
+      "Service-Worker-Allowed": "/owner/",
+    });
+  const size = /^\/owner\/icon-(180|192|512)\.png$/.exec(pathname)?.[1];
+  if (size)
+    return respond(Buffer.from(ownerIcons.get(size), "base64"), "image/png");
+  return null;
+}
