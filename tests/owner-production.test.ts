@@ -55,11 +55,11 @@ beforeAll(async () => {
   await harness.listen();
   const { DB } = (await worker.getEnv()) as { DB: D1Database };
   await DB.exec(
-    "CREATE TABLE outbound_requests (id TEXT, status TEXT, instructions TEXT, destination_number TEXT, created_at TEXT, started_at TEXT, authorized_at TEXT, answered_at TEXT, completed_at TEXT)",
+    "CREATE TABLE outbound_requests (id TEXT, status TEXT, instructions TEXT, destination_number TEXT, created_at TEXT, started_at TEXT, authorized_at TEXT, answered_at TEXT, completed_at TEXT, conversation_id TEXT)",
   );
   await DB.exec(
     [
-      "INSERT INTO outbound_requests VALUES",
+      "INSERT INTO outbound_requests (id, status, instructions, destination_number, created_at, started_at, authorized_at, answered_at, completed_at) VALUES",
       "('private-id','pending_approval','private transcript','+81456789000',datetime('now'),NULL,NULL,NULL,NULL),",
       "('old-pending','pending_approval',NULL,NULL,datetime('now','-20 minutes'),NULL,NULL,NULL,NULL),",
       "('dialing','dialing',NULL,NULL,datetime('now'),datetime('now'),NULL,NULL,NULL),",
@@ -67,6 +67,39 @@ beforeAll(async () => {
       "('completed','completed',NULL,NULL,datetime('now'),NULL,NULL,NULL,datetime('now')),",
       "('failed','failed',NULL,NULL,datetime('now'),NULL,NULL,NULL,datetime('now')),",
       "('old-completed','completed',NULL,NULL,datetime('now','-2 days'),NULL,NULL,NULL,datetime('now','-2 days'));",
+    ].join(" "),
+  );
+  await DB.exec(
+    "CREATE TABLE calls (id TEXT PRIMARY KEY, direction TEXT, caller_name TEXT, caller_number TEXT, destination_number TEXT, started_at TEXT, created_at TEXT)",
+  );
+  await DB.exec(
+    "CREATE TABLE call_summaries (id TEXT PRIMARY KEY, call_id TEXT UNIQUE, summary_it TEXT)",
+  );
+  for (let i = 0; i < 23; i++) {
+    const id = "conversation-" + i;
+    const minutes = "-" + i + " minutes";
+    await DB.prepare(
+      "INSERT INTO calls VALUES (?, 'inbound', ?, '+81000000001', NULL, NULL, datetime('now', ?))",
+    )
+      .bind(
+        id,
+        i === 0 ? "<img src=x onerror=alert(1)>" : "Persona " + i,
+        minutes,
+      )
+      .run();
+    if (i !== 3)
+      await DB.prepare("INSERT INTO call_summaries VALUES (?, ?, ?)")
+        .bind(
+          "summary-" + i,
+          id,
+          i === 0 ? "<script>hostile()</script>" : "Contenuto " + i,
+        )
+        .run();
+  }
+  await DB.exec(
+    [
+      "INSERT INTO calls VALUES ('delayed-import', 'outbound', NULL, NULL, '+81000000002', NULL, datetime('now','+1 day'));",
+      "INSERT INTO outbound_requests (id, status, created_at, answered_at, completed_at, conversation_id) VALUES ('delayed-voice','completed',datetime('now','-3 days'),datetime('now','-3 days'),datetime('now','-3 days'),'delayed-import');",
     ].join(" "),
   );
 });
@@ -159,6 +192,7 @@ it("serves an installable manifest and protects the real outbound aggregate", as
   expect(home.headers.get("Cache-Control")).toBe("no-store");
   expect(homeHtml).toContain("Stato delle chiamate");
   expect(homeHtml).toContain("Notifiche e test");
+  expect(homeHtml).toContain('href="/owner/riepiloghi"');
   expect(homeHtml).toContain("chiamata sono in attesa del collaudo");
   expect(homeHtml).not.toContain("private");
   expect(homeHtml).not.toContain("+81456789000");
@@ -191,6 +225,31 @@ it("serves an installable manifest and protects the real outbound aggregate", as
   expect((await post("/owner/push/demo", {}, cookie)).status).toBe(404);
   expect((await post("/owner/push/subscribe", {}, cookie)).status).toBe(403);
   expect((await get("/stage-password/state", headers)).status).toBe(404);
+});
+
+it("shows at most 20 private summaries in call-time order and escapes their text", async () => {
+  const path = "/owner/riepiloghi";
+  expect((await get(path)).headers.get("Location")).toContain(
+    "next=%2Fowner%2Friepiloghi",
+  );
+  const cookie = session(await signIn(password));
+  const response = await get(path, { Cookie: cookie });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+  const body = await response.text();
+  expect(body.match(/<li><details/g)).toHaveLength(20);
+  expect(body).toContain("&lt;script&gt;hostile()&lt;/script&gt;");
+  expect(body).toContain("&lt;img src=x onerror=alert(1)&gt;");
+  expect(body).not.toContain("<script>");
+  expect(body).toContain("Riepilogo non disponibile.");
+  expect(body).toContain("Contenuto 19");
+  expect(body).not.toContain("Contenuto 20");
+  expect(body).not.toContain("+81000000002");
+  expect(body.indexOf("Contenuto 1<")).toBeLessThan(
+    body.indexOf("Contenuto 2<"),
+  );
+  expect((await post(path, {}, cookie)).status).toBe(405);
 });
 
 it("requires a session and same-origin owner gesture for device enrollment and directs test delivery only to a known device", async () => {

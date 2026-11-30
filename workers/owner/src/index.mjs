@@ -8,6 +8,7 @@ import {
   productionPushAvailable,
   routeProductionNotifications,
 } from "./notification-routes.mjs";
+import { routeConversationSummaries } from "./conversation-summaries.mjs";
 
 const noStore = {
   "Cache-Control": "no-store",
@@ -88,6 +89,7 @@ small{color:#465c57}:focus-visible{outline:3px solid #a85c1b;outline-offset:2px}
 </style><script src="/owner/status.js" defer></script></head>
 <body><main><header><p><img src="/owner/icon-192.png" alt="">Assistente telefonico</p>
 <details><summary>Menu</summary><nav aria-label="Gestisci il pannello">
+<a href="/owner/riepiloghi">Riepiloghi</a>
 ${pushAvailable ? '<a href="/owner/notifiche">Notifiche e test</a>' : ""}
 <a href="/owner/dispositivi">Dispositivi collegati</a><a href="/owner/password">Cambia password</a>
 </nav></details></header>
@@ -228,6 +230,8 @@ export default {
       });
     const access = await productionOwnerAccess(request, url, env);
     if (access instanceof Response) return access;
+    const summaries = await routeConversationSummaries(access, url, env);
+    if (summaries) return summaries;
     const notifications = await routeProductionNotifications(access, url, env);
     if (notifications) return notifications;
     const devices = await routeProductionDevices(access, env);
