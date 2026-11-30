@@ -193,6 +193,8 @@ try {
   });
   const context = await createContext();
   const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
   const signIn = await page.goto(origin + "/owner/");
   assert.equal(signIn.status(), 200);
   assert.equal(new URL(page.url()).pathname, "/owner/accesso");
@@ -294,6 +296,17 @@ try {
   await deepLink.waitForURL(origin + "/owner/");
   verification = "ritorno automatico";
   await page.getByText(receipt, { exact: true }).waitFor();
+  assert.deepEqual(pageErrors, []);
+  const initialSeconds = Number(
+    await page.locator("[data-return-home-ms]").textContent(),
+  );
+  await page.waitForFunction(
+    (previous) =>
+      Number(document.querySelector("[data-return-home-ms]")?.textContent) <
+      previous,
+    initialSeconds,
+    { timeout: 3000 },
+  );
   await page.waitForURL(origin + "/owner/", { timeout: 33000 });
 
   // A second authenticated tab follows the incoming request without clicking.

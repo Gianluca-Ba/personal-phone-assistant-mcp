@@ -1,4 +1,5 @@
-export const ownerMonitorScript = String.raw`"use strict";
+export const ownerMonitorScript = String.raw`(() => {
+"use strict";
 const home = "/owner/";
 const canonical = /^\/owner\/calls\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const monitorStatus = document.getElementById("monitor-status");
@@ -94,4 +95,5 @@ window.addEventListener("pageshow", (event) => {
   }
 });
 void poll();
-countdown();`;
+countdown();
+})();`;
