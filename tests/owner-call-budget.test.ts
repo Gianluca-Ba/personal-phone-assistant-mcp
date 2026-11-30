@@ -143,7 +143,9 @@ it.each([249999, 250000])(
     const { stage, f, ask, get, answer, choicesSent } = await startAt(elapsed);
     const request = ask();
     const initial = await (await get()).text();
-    expect(initial).toContain("30 secondi");
+    expect(initial).toContain(
+      `<time datetime="${new Date(f.now() + 30000).toISOString()}">`,
+    );
     const token = nonce(initial);
     f.advance(29999);
     expect((await answer(token)).status).toBe(303);

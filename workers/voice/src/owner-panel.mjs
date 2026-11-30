@@ -23,6 +23,7 @@ function authorized(request, env) {
 }
 function callEnded(bridge) {
   return (
+    bridge.ownerClarification?.ended ||
     bridge.ended ||
     bridge.failing ||
     bridge.voice?.readyState !== 1 ||
@@ -32,6 +33,65 @@ function callEnded(bridge) {
     bridge.controller?.recipientTerminal
   );
 }
+const stateHeader = "X-Owner-Panel-State";
+const tokyoTime = new Intl.DateTimeFormat("it-IT", {
+  timeZone: "Asia/Tokyo",
+  dateStyle: "short",
+  timeStyle: "medium",
+});
+// Poll only the authenticated read surface. Preserve focus and the form while
+// the same question is pending. A decision is always a native user-initiated POST.
+const panelScript = `
+const panel = document.getElementById("decision");
+let expiredTimer, pollTimer, busy = false, finished = false;
+function scheduleExpiry(requestStart) {
+  clearTimeout(expiredTimer);
+  const form = panel.querySelector("form");
+  if (!form) return;
+  const remaining = Number(form.dataset.remainingMs) - (performance.now() - requestStart);
+  expiredTimer = setTimeout(() => {
+    panel.textContent = "La finestra di risposta si è chiusa.";
+    poll();
+  }, Math.max(0, remaining));
+}
+async function poll() {
+  if (busy || finished) return;
+  clearTimeout(pollTimer);
+  busy = true;
+  const start = performance.now();
+  try {
+    const res = await fetch(location.pathname, {
+      method: "GET", cache: "no-store", credentials: "same-origin", redirect: "error",
+      headers: {"X-Owner-Panel-State": panel.dataset.state},
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.status === 204) return;
+    if ([401, 403, 404, 410].includes(res.status)) {
+      finished = true;
+      clearTimeout(expiredTimer);
+      panel.textContent = "Questa scelta non è più disponibile.";
+      const message = await res.text();
+      if (message) panel.textContent = message;
+      return;
+    }
+    const state = res.headers.get("X-Owner-Panel-State");
+    if (res.ok && state && panel.dataset.state !== state) {
+      const template = document.createElement("template");
+      template.innerHTML = await res.text();
+      panel.replaceChildren(template.content);
+      panel.dataset.state = state;
+      scheduleExpiry(start);
+    }
+  } catch {} finally {
+    busy = false;
+    if (!finished) pollTimer = setTimeout(poll, 2000);
+  }
+}
+const navigation = performance.getEntriesByType("navigation")[0];
+scheduleExpiry(navigation?.requestStart || performance.now());
+pollTimer = setTimeout(poll, 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+`;
 export async function routeOwnerPanel(request, env, session = null) {
   const url = new URL(request.url);
   const match = route.exec(url.pathname);
@@ -69,6 +129,11 @@ export async function routeOwnerPanel(request, env, session = null) {
   if (!gate || bridge.context?.request_id !== match[1])
     return response("Chiamata non disponibile", 404);
   if (callEnded(bridge)) return response("Chiamata terminata", 410);
+  if (gate.insufficientTime)
+    return response(
+      "Il tempo rimasto è insufficiente. L’assistente concluderà la chiamata lasciando aperta la questione.",
+      410,
+    );
   gate.expire();
   if (request.method === "POST") {
     const reader = request.body?.getReader();
@@ -93,17 +158,35 @@ export async function routeOwnerPanel(request, env, session = null) {
     return response(null, 303, { Location: url.pathname });
   }
   const q = gate.question;
+  const state = q?.status ?? "idle";
+  const previous = request.headers.get(stateHeader);
+  if (previous === state) return response(null, 204);
   const content = gate.pending
-    ? `<p>${q.title}</p><p>Rispondi entro ${Math.max(0, Math.ceil((q.deadline - bridge.now()) / 1000))} secondi.</p>
-    <form method="post"><input type="hidden" name="nonce" value="${q.nonce}"><button name="choice" value="clarify">${q.clarifyLabel}</button>
+    ? `<p>${q.title}</p><p>Rispondi entro <time datetime="${new Date(q.deadline).toISOString()}">${tokyoTime.format(q.deadline)} JST</time> (ora di Tokyo).</p>
+    <form method="post" data-remaining-ms="${Math.max(0, q.deadline - bridge.now())}"><input type="hidden" name="nonce" value="${q.nonce}"><button name="choice" value="clarify">${q.clarifyLabel}</button>
     <button name="choice" value="close">Concludi e lascia la questione aperta</button></form>`
-    : `<p>${!q ? "In ascolto di una domanda…" : q.status === "expired" ? "Tempo scaduto. L’assistente concluderà la chiamata." : q.status === "provider_closed" ? "Il canale vocale ha chiuso la domanda. L’assistente concluderà la chiamata." : "Scelta registrata."}</p>`;
+    : `<p>${!q ? "In ascolto di una domanda…" : state === "delivering" ? "Scelta inviata. In attesa della conferma del servizio vocale." : state === "expired" ? "Tempo scaduto. L’assistente concluderà la chiamata." : state === "provider_closed" ? "Il canale vocale ha chiuso la domanda. L’assistente concluderà la chiamata." : "Scelta registrata."}</p>`;
+  const htmlHeaders = {
+    "Content-Type": "text/html; charset=utf-8",
+    [stateHeader]: state,
+  };
+  if (previous !== null) return response(content, 200, htmlHeaders);
+  const nonce = crypto.randomUUID();
   return response(
-    `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    ${!q ? '<meta http-equiv="refresh" content="3">' : ""}<title>Decisione sulla chiamata</title>
+    `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Decisione sulla chiamata</title>
     <style>body{font:1rem/1.5 system-ui;margin:3rem auto;max-width:32rem;padding:0 1rem;color:#142936;background:#f8faf9}button{display:block;margin:1rem 0;padding:.7rem 1rem;font:inherit;cursor:pointer}code{overflow-wrap:anywhere}</style></head>
-    <body><main><h1>Decisione sulla chiamata</h1><p>Richiesta <code>${match[1]}</code></p>${content}</main></body></html>`,
+    <body><main><h1>Decisione sulla chiamata</h1><p>Richiesta <code>${match[1]}</code></p>
+    <section id="decision" data-state="${state}" aria-live="polite">${content}</section>
+    <noscript><p><a href="${url.pathname}">Aggiorna lo stato della chiamata</a></p></noscript>
+    </main><script nonce="${nonce}">${panelScript}</script></body></html>`,
     200,
-    { "Content-Type": "text/html; charset=utf-8" },
+    {
+      ...htmlHeaders,
+      "Content-Security-Policy":
+        headers["Content-Security-Policy"] +
+        "; connect-src 'self'; script-src 'nonce-" +
+        nonce +
+        "'",
+    },
   );
 }
