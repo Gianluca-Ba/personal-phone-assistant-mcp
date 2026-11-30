@@ -250,13 +250,15 @@ it("shows at most 20 private summaries in call-time order and escapes their text
   expect(body).toContain("Riepilogo non disponibile.");
   expect(body).toContain("Riepilogo storico");
   expect(body).toContain("Riepilogo in verifica");
+  expect(body).toContain("Il riepilogo comparirà dopo la verifica.");
+  expect(body).not.toContain("Contenuto 2<");
   expect(body).toContain("Richiesta ancora aperta");
   expect(body).toContain("Verificare il costo.");
   expect(body).toContain("Contenuto 19");
   expect(body).not.toContain("Contenuto 20");
   expect(body).not.toContain("+81000000002");
   expect(body.indexOf("Contenuto 1<")).toBeLessThan(
-    body.indexOf("Contenuto 2<"),
+    body.indexOf("Riepilogo in verifica"),
   );
   expect((await post(path, {}, cookie)).status).toBe(405);
 });

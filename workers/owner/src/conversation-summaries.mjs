@@ -75,16 +75,20 @@ function conversation(row, open) {
     time && Number.isFinite(time.valueOf())
       ? `<time datetime="${time.toISOString()}">${escape(dateFormat.format(time))}</time>`
       : "Data non disponibile";
-  const content = row.summary_it?.trim();
   const result = outcomes.get(row.outcome);
-  const awaiting = ["pending", "sending"].includes(row.notification_status);
+  const awaiting =
+    !result && ["pending", "sending"].includes(row.notification_status);
+  const content = awaiting ? null : row.summary_it?.trim();
   const label =
     result ||
     (awaiting ? "Riepilogo in verifica" : content ? "Riepilogo storico" : "");
   const action = result && row.action_required?.trim();
+  const emptyText = awaiting
+    ? "Il riepilogo comparirà dopo la verifica."
+    : "Riepilogo non disponibile.";
   return `<li><details${open ? " open" : ""}>
 <summary><strong>${escape(person || direction)}</strong><span>${person ? direction + " · " : ""}${when}${label ? " · " + label : ""}</span></summary>
-<p class="${content ? "summary-text" : "muted"}">${content ? escape(content) : "Riepilogo non disponibile."}</p>
+<p class="${content ? "summary-text" : "muted"}">${content ? escape(content) : emptyText}</p>
 ${action ? `<p class="summary-text"><strong>Prossima azione</strong> ${escape(action)}</p>` : ""}
 </details></li>`;
 }
