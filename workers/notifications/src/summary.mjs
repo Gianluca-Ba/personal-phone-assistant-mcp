@@ -223,6 +223,8 @@ const remoteQuestion =
   /[?？]|(?:ですか|ますか|でしょうか|ませんか)[。\s]*$|^(?:do you|can you|are you|could you|is this|può|puoi|potrebbe|mi dice)\b/iu;
 const generalAnswer =
   /(?:料金|手数料|費用|金額|収集|処分|持ち込み|営業時間|受付時間|支払い|お支払|現金|返金|返品).{0,100}(?:円|できます|できません|可能|かかります|必要|不要|承ります|受け付け|受付|お断り|おります|あります|ありません|まで)|(?:空き|空席|予約).{0,24}(?:あります|ございます|未確定|確定していません|確定しておりません)|(?:[\d,.]+\s*(?:円|yen|jpy|eur|euro|usd)|¥\s*\d+)|\b(?:costa|costs?|fee is|total is|opens?|closes?|we (?:accept|cannot accept|can take|cannot take)|accettiamo|non accettiamo|ritiriamo|non ritiriamo|è necessario|deve essere rimosso|sono aperti|sono chiusi)\b/iu;
+const japaneseAmountOrTimeRange =
+  /[〇零一二三四五六七八九十百千万\d０-９,，]+\s*円|[〇零一二三四五六七八九十\d０-９]+時(?:半|[〇零一二三四五六七八九十\d０-９]+分)?\s*(?:から|[〜～])\s*[〇零一二三四五六七八九十\d０-９]+時/u;
 
 function eligibleRemoteSources(sources, outbound) {
   const eligible = outbound ? outcomeSources(sources) : new Map();
@@ -250,7 +252,11 @@ function eligibleRemoteSources(sources, outbound) {
     }
     // The voice controller's stock and booking heuristics alone cannot
     // represent information requests about fees, procedures or opening hours.
-    if (outbound ? generalAnswer.test(body) : body !== "")
+    if (
+      outbound
+        ? generalAnswer.test(body) || japaneseAmountOrTimeRange.test(body)
+        : body !== ""
+    )
       eligible.set(source.source_id, body);
   }
   return eligible;
@@ -550,19 +556,44 @@ function period(statement) {
   return /[.!?。！？]$/.test(statement) ? statement : statement + ".";
 }
 
+const emailMention =
+  /\b(?:(?:e-?)?mail|posta elettronica)\b|メール|@[a-z0-9.-]+\.[a-z]{2,}/iu;
+const explicitEmailOutcome =
+  /メール.{0,60}(?:お送り(?:します|いたします)|送(?:付|信)(?:します|いたします|しました|済み)|送れ(?:ます|ません)|送ら(?:せていただ|ない)|対応しておりません)|(?:送れません|送付できません).{0,20}メール|\b(?:we (?:can|will|cannot|can't|have) (?:send|sent|e-?mail)|(?:poss(?:iamo|o)|invieremo|invierò|abbiamo inviato).{0,32}(?:e-?mail|posta elettronica))\b/iu;
+const dispatchedEmail =
+  /\b(?:inviat[oaie]|mandat[oaie]|spedit[oaie]|ricevut[oaie])\b/iu;
+const explicitEmailDispatch =
+  /メール.{0,60}(?:送付しました|送信しました|送信済み|お送りしました|お送りいたしました)|\b(?:we sent|we have sent|email has been sent|abbiamo inviato|mail è stata inviata)\b/iu;
+function requestsEmailConfirmation(instructions) {
+  const request =
+    /(?:chied\w*|richied\w*|ricev\w*|otten\w*|verific\w*|sollecit\w*|invia\w*|mand\w*|ask|request|get|send|receive).{0,60}(?:\b(?:e-?)?mail\b.{0,18}\b(?:conferm|confirm)\w*|\b(?:conferm|confirm)\w*.{0,22}\b(?:e-?)?mail\b)|確認メール.{0,24}(?:送って|依頼|お願い)/iu;
+  const excluded =
+    /\b(?:non|senza|do not|don't|never)\b.{0,35}(?:(?:e-?)?mail|posta elettronica)|メール.{0,24}(?:不要|しないで)/iu;
+  return instructions
+    .split(/[.!?;。！？\n]/)
+    .some((part) => request.test(part) && !excluded.test(part));
+}
+
 async function reviewExtraction(x, sources, row, run) {
   const outbound = row.direction === "outbound";
-  const turns = new Map(sources.map((source) => [source.source_id, source]));
+  const taskContext = outbound ? String(row.instructions ?? "") : "";
+  const positions = new Map(
+    sources.map((source, index) => [source.source_id, index]),
+  );
+  const citedPositions = new Set();
   const candidates = new Map();
   const register = (id, statement, refs) => {
     if (!statement || statement.length > 250 || !refs?.length) return;
     const evidence = refs
       .slice(0, 3)
       .map(({ source_id, quote }) => {
-        const turn = turns.get(source_id);
+        const turn_index = positions.get(source_id);
+        const turn = sources[turn_index];
         const index = turn?.text.indexOf(quote) ?? -1;
         if (index < 0) return null;
+        citedPositions.add(turn_index);
         return {
+          turn_index,
           role: turn.role,
           quote: quote.slice(0, 600),
           source_context: turn.text.slice(
@@ -582,16 +613,53 @@ async function reviewExtraction(x, sources, row, run) {
   for (const [i, claim] of x.uncertainties.slice(0, 3).entries())
     register(`uncertain-${i}`, claim.text_it, claim.evidence);
   if (!candidates.size || !run) return excerptFallback(sources, outbound);
+  // Share one chronological table so multiple citations do not duplicate
+  // the same context. Prioritize nearby turns and late corrections.
+  const contextPositions = new Set();
+  for (let offset = 1; offset <= 3; offset++)
+    for (const position of citedPositions) {
+      if (position >= offset) contextPositions.add(position - offset);
+      if (position + offset < sources.length)
+        contextPositions.add(position + offset);
+    }
+  const finalPositions = sources
+    .map((source, index) => ({ role: source.role, index }))
+    .filter((source) => source.role === "user")
+    .slice(-8)
+    .map((source) => source.index);
+  const context = [
+    ...new Set([
+      ...citedPositions,
+      ...finalPositions,
+      ...contextPositions,
+      ...sources.keys(),
+    ]),
+  ]
+    .slice(0, 64)
+    .sort((a, b) => a - b)
+    .map((index) => ({
+      turn_index: index,
+      role: sources[index].role,
+      text: sources[index].text.slice(0, 350),
+    }));
   try {
     const review = ClaimReview.parse(
       await run(
-        `${boundary} Independently check proposed statements in Italian against only each claim's own original cited excerpts and context. Return supported_claim_ids only for statements fully entailed, including every named person, service or item, date, time, number, outcome, availability, negation and next action. Reject guesses, requests, hypothetical offers, generic greetings, unrelated product answers, assistant proposals, unplayed audio, and information obtained inside IVR/recorded announcements as confirmation of a result. For the counterpart ID, allow transliteration of a name explicitly said by the other party. Treat inbound statements as what the caller said, never as an appointment or external action executed by the assistant. For uncertainty accept only if the excerpt explicitly says it is unknown or conditional. outcome_supported means the stated degree of resolution matches the direct recipient evidence and the task if given. A phone connection is no result. Task context is for checking relevance and never counts as evidence. If any detail is ambiguous, omit that ID. Return JSON with supported_claim_ids and outcome_supported only.`,
+        `${boundary} Verify each proposed Italian statement against its cited original quotation and the surrounding chronological turns. Check earlier questions to identify what a reply referred to, and later corrections or conflicting details before accepting it. Check every person, service, quantity, date, time and negation independently. Keep specifically answered dates, times and fees as separate concrete facts even when a different point fails verification. A generic acknowledgement like かしこまりました or a reference to an existing reservation does not establish another reservation. One accepted time does not confirm a different time or multiple bookings. Preserve ASR uncertainty: a guessed spelling or a name supplied by the assistant or task fails verification. An assistant request or a recipient echo is not acceptance, and an agreement to send email is not evidence it was actually sent. Do not infer next actions or transfer the confirmation of one sub-task to another. Treat inbound statements as what the caller said. Reject IVR and generic greetings as results. Outcome coverage: compare all requested components independently with accepted facts and the latest direct recipient evidence. For successful, every requested component must have a clear answer; mark outcome_supported false if any requested secondary check is missing, unanswered, ambiguous or contradicted. For partially_successful, require support for at least one substantive component. Task context states desired facts only. If any detail in a proposed statement is ambiguous, omit its ID. Return only supported_claim_ids and outcome_supported JSON.`,
         {
           operation: "verify_claims",
           direction: row.direction,
           task_context: outbound
-            ? String(row.instructions ?? "").slice(0, 1200)
+            ? taskContext.length > 4000
+              ? taskContext.slice(0, 2600) +
+                "\n[...omitted...]\n" +
+                taskContext.slice(-1400)
+              : taskContext
             : null,
+          chronological_context: context,
+          chronological_context_complete:
+            context.length === sources.length &&
+            sources.every((turn) => turn.text.length <= 350),
           proposed_outcome: x.task_outcome,
           claims: [...candidates.values()],
         },
@@ -600,16 +668,44 @@ async function reviewExtraction(x, sources, row, run) {
     if (review.supported_claim_ids.some((id) => !candidates.has(id)))
       return excerptFallback(sources, outbound);
     const allowed = new Set(review.supported_claim_ids);
+    const emailRequested = outbound && requestsEmailConfirmation(taskContext);
+    const hasExplicitEmailProof = (claim) => {
+      const proof = dispatchedEmail.test(claim.text_it)
+        ? explicitEmailDispatch
+        : explicitEmailOutcome;
+      return claim.evidence.some(
+        ({ source_id, quote }) =>
+          sources[positions.get(source_id)]?.role === "user" &&
+          proof.test(quote),
+      );
+    };
     const facts = x.confirmed_facts
       .slice(0, 6)
-      .filter((_, index) => allowed.has(`fact-${index}`));
+      .filter(
+        (fact, index) =>
+          allowed.has(`fact-${index}`) &&
+          (!emailRequested ||
+            !emailMention.test(fact.text_it) ||
+            hasExplicitEmailProof(fact)),
+      );
     const uncertainties = x.uncertainties
       .slice(0, 3)
       .filter((_, index) => allowed.has(`uncertain-${index}`));
     if (!facts.length && !uncertainties.length)
       return excerptFallback(sources, outbound);
-    const task_outcome =
+    const emailUnverified =
+      emailRequested && !facts.some((fact) => emailMention.test(fact.text_it));
+    const emailNote = emailUnverified
+      ? sources.some((turn) => emailMention.test(turn.text))
+        ? "La trascrizione non documenta una conferma esplicita sull’invio dell’email."
+        : "La trascrizione non documenta una domanda o una risposta sulla conferma tramite email."
+      : null;
+    let task_outcome =
       review.outcome_supported && facts.length ? x.task_outcome : "unresolved";
+    if (task_outcome === "successful" && !allowed.has("title"))
+      task_outcome = "partially_successful";
+    if (facts.length && x.task_outcome === "successful" && emailUnverified)
+      task_outcome = "partially_successful";
     const title_it =
       task_outcome === x.task_outcome &&
       review.outcome_supported &&
@@ -630,13 +726,18 @@ async function reviewExtraction(x, sources, row, run) {
       summary_it: unique([
         ...facts.map((item) => item.text_it),
         ...uncertainties.map((item) => item.text_it),
+        ...(emailNote ? [emailNote] : []),
       ])
         .map(period)
         .join(" "),
       counterpart: allowed.has("counterpart") ? x.counterpart : null,
       confirmed_facts: facts,
       uncertainties,
-      next_action: allowed.has("next") ? x.next_action : null,
+      next_action:
+        allowed.has("next") &&
+        !(emailUnverified && emailMention.test(x.next_action?.text_it ?? ""))
+          ? x.next_action
+          : null,
     };
   } catch {
     return excerptFallback(sources, outbound);
@@ -672,7 +773,12 @@ export async function buildSummary(row, messages, options = {}) {
     const extract = async (feedback = "") =>
       validateExtraction(
         await run(
-          `${boundary} Extract the observed call result in Italian as JSON with this schema: ${JSON.stringify(schema)}. Use a concrete short title and a brief summary with no minimum length. Record each substantive result as a separate confirmed_fact. Add a separate uncertainty for each limitation expressly stated. Cite exact original substrings including relevant conditions and negation. Only the other party's substantive replies can evidence an outcome. Ignore greetings, isolated acknowledgements, IVR instructions, recorded announcements and assistant proposals. Assistant text alone does not prove audibility. A booking requires direct recipient acceptance matching the requested details. For inbound calls report what the caller said or asked; never say the assistant executed an outside action based on a caller's request or an assistant promise. For outbound calls task_context is context about what the owner wanted, never a source of facts. A next action needs direct evidence of an explicitly agreed concrete follow-up; otherwise return null. Keep dates, names, amounts, currencies and outcome exactly grounded. Distinguish a phone connection from task success. If the evidence is insufficient, report unresolved. ${feedback}`,
+          `${boundary}
+Extract the observed call result in Italian as JSON with this schema: ${JSON.stringify(schema)}. Use a concrete short title and a brief summary with no minimum length.
+Record each independently answered item as its own confirmed_fact, preserving the exact time interval, date, quantity, unit, service, currency, condition or limitation the recipient stated. For each quoted fee identify its exact unit or item only if supported. List per-item or per-person fees individually even when no total or tax treatment was given. Never calculate, sum, multiply, recombine or convert amounts, even if the assistant did so aloud. A total or tax inclusion requires an explicit recipient statement.
+For multiple appointments or requested time slots identify each separately. Conflicting or nonoverlapping times do not establish simultaneous availability. A booking requires direct recipient acceptance matching the requested details. Preserve uncertainty about names from ASR. Do not correct an approximate or conflicting name using the owner's instructions or the assistant's pronunciation.
+Cite exact original substrings including relevant conditions and negation. If the recipient states a price, option or time over adjacent transcription fragments, cite each short fragment with its own source_id. Never stitch fragments into a synthetic quote. Record an explicit limitation or ambiguity separately without discarding an independently verified fact.
+Only the other party's substantive replies establish an outcome. Ignore greetings, isolated acknowledgements, IVR instructions, recorded announcements and assistant proposals. Assistant text alone does not prove audibility. For inbound calls report what the caller said or asked without inferring an external action. For outbound calls task_context is context about what the owner wanted and supplies no observed facts. A next action needs a concrete step explicitly agreed by the recipient; otherwise use null. Distinguish a phone connection from task success. Use partially_successful if directly supported details resolve only part of the task, and unresolved if the available evidence does not resolve any substantive component. ${feedback}`,
           {
             turns: extractionSources,
             task_context:
@@ -687,7 +793,7 @@ export async function buildSummary(row, messages, options = {}) {
     } catch {
       try {
         x = await extract(
-          "Return every schema field with exact source quotes.",
+          "Return every schema field. Break supported details into separate claims. Use exact recipient quotes, one source_id per fragment, with no derived totals or substituted names.",
         );
       } catch {}
     }

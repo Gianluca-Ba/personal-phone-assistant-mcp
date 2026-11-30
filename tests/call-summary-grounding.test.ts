@@ -32,6 +32,57 @@ const draft = {
 };
 
 describe("Evidence-reviewed call summaries", () => {
+  it("preserves Japanese prices and time ranges spoken in separate turns without using questions as answers", async () => {
+    const messages = [
+      { ...reply, id: "price", text: "一時間二千二百円でございます。" },
+      {
+        ...reply,
+        id: "time",
+        text: "十四時から十五時のお時間になっております。",
+      },
+      { ...reply, id: "question", text: "十三時から十四時ですか？" },
+    ];
+    const facts = [
+      "La tariffa è di 2.200 yen per un’ora.",
+      "Fascia indicata 14:00–15:00.",
+      "Fascia indicata 13:00–14:00.",
+    ].map((text_it, index) => ({
+      text_it,
+      evidence: [
+        { source_id: messages[index].id, quote: messages[index].text },
+      ],
+    }));
+    const result = await buildSummary(row, messages, {
+      infer: async (_system: string, input: any) => {
+        if (input.operation === "translate_turn")
+          return { speaker: "Other Party", english: input.text };
+        if (input.operation === "verify_claims") {
+          expect(input.claims.map((claim: any) => claim.id)).toEqual([
+            "title",
+            "fact-0",
+            "fact-1",
+          ]);
+          return {
+            supported_claim_ids: ["title", "fact-0", "fact-1"],
+            outcome_supported: true,
+          };
+        }
+        return {
+          ...draft,
+          counterpart: null,
+          title_it: "Tariffa e orario",
+          summary_it: "Tariffa e orario indicati.",
+          outcome_evidence: facts[0].evidence,
+          confirmed_facts: facts,
+          next_action: null,
+        };
+      },
+    });
+    expect(result.confirmed_facts).toEqual(
+      facts.slice(0, 2).map((fact) => fact.text_it),
+    );
+  });
+
   it("keeps real fee details and rejects unrelated reservations, instructions and names for every email format", async () => {
     const result = await buildSummary(
       row,
@@ -58,6 +109,7 @@ describe("Evidence-reviewed call summaries", () => {
               statement: draft.confirmed_facts[0].text_it,
               evidence: [
                 {
+                  turn_index: 0,
                   role: "user",
                   quote: reply.text,
                   source_context: reply.text,
@@ -91,6 +143,137 @@ describe("Evidence-reviewed call summaries", () => {
     for (const value of [html, text]) expect(value).toContain("900 yen");
   });
 
+  it.each([
+    {
+      desc: "two booked windows with a request for email that has no clear reply",
+      later: "十四時から十五時と十二時から十三時のご予約を承っております。",
+      reviewed: ["title", "fact-0", "fact-1", "fact-2", "next"],
+      expected: [
+        "La fascia 14:00–15:00 è confermata.",
+        "La fascia 12:00–13:00 è confermata.",
+      ],
+      emailQuestion: true,
+    },
+    {
+      desc: "one booked window with an explicit date conflict on the other",
+      later:
+        "十二時から十三時は一月三十日のご予約です。十一月三十日は確定していません。",
+      reviewed: ["fact-0", "next"],
+      expected: ["La fascia 14:00–15:00 è confermata."],
+      emailQuestion: false,
+    },
+  ])(
+    "preserves supported times for $desc",
+    async ({ later, reviewed, expected, emailQuestion }) => {
+      const conversation = [
+        {
+          id: "q-first",
+          role: "assistant",
+          text: "十一月三十日の十二時から十三時のご予約ですか。",
+        },
+        { id: "ack", role: "user", text: "かしこまりました。" },
+        {
+          id: "q-second",
+          role: "assistant",
+          text: "同日の十四時から十五時はいかがですか。",
+        },
+        {
+          id: "confirmed",
+          role: "user",
+          text: "十四時から十五時のご予約を承っております。",
+        },
+        {
+          id: "check",
+          role: "assistant",
+          text: "十二時から十三時も同日か確認してください。",
+        },
+        { id: "correction", role: "user", text: later },
+        ...(emailQuestion
+          ? [
+              {
+                id: "q-mail",
+                role: "assistant",
+                text: "確認メールをお送りいただけますか。",
+              },
+              {
+                id: "mail-echo",
+                role: "user",
+                text: "メールを送ってほしいみたいな、すみません。手数料は900円です。",
+              },
+            ]
+          : []),
+      ];
+      const second = [{ source_id: "confirmed", quote: conversation[3].text }];
+      const misleadingReport = {
+        ...draft,
+        counterpart: null,
+        title_it: "Entrambe le prenotazioni confermate",
+        summary_it: "Entrambe le prenotazioni e l’invio email sono confermati.",
+        outcome_evidence: second,
+        confirmed_facts: [
+          { text_it: "La fascia 14:00–15:00 è confermata.", evidence: second },
+          { text_it: "La fascia 12:00–13:00 è confermata.", evidence: second },
+          ...(emailQuestion
+            ? [
+                {
+                  text_it: "La conferma è stata inviata via email.",
+                  evidence: [
+                    { source_id: "mail-echo", quote: conversation[7].text },
+                  ],
+                },
+              ]
+            : []),
+        ],
+        next_action: {
+          text_it: "Il centro invierà la conferma via email.",
+          evidence: second,
+        },
+      };
+      const result = await buildSummary(
+        {
+          ...row,
+          instructions:
+            "Verifica entrambe le vasche del 30 novembre: 12–13 e 14–15, una persona per vasca. Chiedi conferma via email se possibile.",
+        },
+        conversation,
+        {
+          infer: async (_system: string, input: any) => {
+            if (input.operation === "translate_turn")
+              return { speaker: "Other Party", english: input.text };
+            if (input.operation === "verify_claims") {
+              expect(input.chronological_context_complete).toBe(true);
+              expect(input.chronological_context).toEqual(
+                conversation.map((turn, index) => ({
+                  turn_index: index,
+                  role: turn.role,
+                  text: turn.text,
+                })),
+              );
+              expect(
+                input.claims.find(({ id }: { id: string }) => id === "fact-1")
+                  .evidence[0].turn_index,
+              ).toBe(3);
+              return {
+                supported_claim_ids: reviewed,
+                outcome_supported: emailQuestion,
+              };
+            }
+            return misleadingReport;
+          },
+        },
+      );
+      expect(result.task_outcome).toBe("partially_successful");
+      expect(result.confirmed_facts).toEqual(expected);
+      expect(result.summary_it).toContain(
+        emailQuestion
+          ? "non documenta una conferma esplicita sull’invio"
+          : "non documenta una domanda o una risposta",
+      );
+      expect(result.summary_it).not.toContain("Entrambe");
+      expect(result.next_action).toBeNull();
+    },
+  );
+
   it("reuses a short approved report even when the first translation refuses alignment", async () => {
     const recorded = {
       title_it: "Costo del ritiro",
@@ -118,6 +301,34 @@ describe("Evidence-reviewed call summaries", () => {
       expect(value).not.toContain("1,900");
     }
   });
+
+  it.each([
+    "Chiedi conferma della tariffa; non chiedere recapiti o conferme via email.",
+    "Chiedi conferma della tariffa e consulta il recapito email indicato in rubrica.",
+  ])(
+    "does not require an unrelated or forbidden email for %s",
+    async (instructions) => {
+      const result = await buildSummary({ ...row, instructions }, [reply], {
+        infer: async (_system: string, input: any) => {
+          if (input.operation === "translate_turn")
+            return { speaker: "Other Party", english: "The fee is 900 yen." };
+          if (input.operation === "verify_claims")
+            return {
+              supported_claim_ids: ["title", "fact-0"],
+              outcome_supported: true,
+            };
+          return {
+            ...draft,
+            title_it: "Tariffa comunicata",
+            confirmed_facts: [draft.confirmed_facts[0]],
+            next_action: null,
+          };
+        },
+      });
+      expect(result.task_outcome).toBe("successful");
+      expect(result.summary_it).not.toContain("email");
+    },
+  );
 
   it("retains a marked original excerpt if extraction fails", async () => {
     const result = await buildSummary(
