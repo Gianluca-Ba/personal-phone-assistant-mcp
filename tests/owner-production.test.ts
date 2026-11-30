@@ -73,7 +73,7 @@ beforeAll(async () => {
     "CREATE TABLE calls (id TEXT PRIMARY KEY, direction TEXT, caller_name TEXT, caller_number TEXT, destination_number TEXT, started_at TEXT, created_at TEXT)",
   );
   await DB.exec(
-    "CREATE TABLE call_summaries (id TEXT PRIMARY KEY, call_id TEXT UNIQUE, summary_it TEXT)",
+    "CREATE TABLE call_summaries (id TEXT PRIMARY KEY, call_id TEXT UNIQUE, summary_it TEXT, outcome TEXT, action_required TEXT, notification_status TEXT)",
   );
   for (let i = 0; i < 23; i++) {
     const id = "conversation-" + i;
@@ -88,7 +88,9 @@ beforeAll(async () => {
       )
       .run();
     if (i !== 3)
-      await DB.prepare("INSERT INTO call_summaries VALUES (?, ?, ?)")
+      await DB.prepare(
+        "INSERT INTO call_summaries (id, call_id, summary_it) VALUES (?, ?, ?)",
+      )
         .bind(
           "summary-" + i,
           id,
@@ -101,6 +103,9 @@ beforeAll(async () => {
       "INSERT INTO calls VALUES ('delayed-import', 'outbound', NULL, NULL, '+81000000002', NULL, datetime('now','+1 day'));",
       "INSERT INTO outbound_requests (id, status, created_at, answered_at, completed_at, conversation_id) VALUES ('delayed-voice','completed',datetime('now','-3 days'),datetime('now','-3 days'),datetime('now','-3 days'),'delayed-import');",
     ].join(" "),
+  );
+  await DB.exec(
+    "UPDATE call_summaries SET outcome = 'unresolved', action_required = 'Verificare il costo.' WHERE id = 'summary-1'; UPDATE call_summaries SET notification_status = 'pending' WHERE id = 'summary-2';",
   );
 });
 afterAll(() => harness.close());
@@ -243,6 +248,10 @@ it("shows at most 20 private summaries in call-time order and escapes their text
   expect(body).toContain("&lt;img src=x onerror=alert(1)&gt;");
   expect(body).not.toContain("<script>");
   expect(body).toContain("Riepilogo non disponibile.");
+  expect(body).toContain("Riepilogo storico");
+  expect(body).toContain("Riepilogo in verifica");
+  expect(body).toContain("Richiesta ancora aperta");
+  expect(body).toContain("Verificare il costo.");
   expect(body).toContain("Contenuto 19");
   expect(body).not.toContain("Contenuto 20");
   expect(body).not.toContain("+81000000002");

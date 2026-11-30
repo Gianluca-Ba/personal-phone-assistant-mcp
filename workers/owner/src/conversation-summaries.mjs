@@ -4,6 +4,12 @@ const dateFormat = new Intl.DateTimeFormat("it-IT", {
   timeStyle: "short",
   timeZone: "Asia/Tokyo",
 });
+const outcomes = new Map([
+  ["successful", "Richiesta risolta"],
+  ["partially_successful", "Richiesta risolta in parte"],
+  ["unresolved", "Richiesta ancora aperta"],
+  ["failed", "Richiesta non riuscita"],
+]);
 const headers = {
   "Cache-Control": "no-store",
   "Referrer-Policy": "no-referrer",
@@ -39,7 +45,7 @@ async function newestConversations(env) {
         ORDER BY call_time DESC, c.id DESC
         LIMIT 20
       )
-      SELECT latest.*, s.summary_it
+      SELECT latest.*, s.summary_it, s.outcome, s.action_required, s.notification_status
       FROM latest
       LEFT JOIN call_summaries s ON s.call_id = latest.id
       ORDER BY latest.call_time DESC, latest.id DESC
@@ -70,9 +76,16 @@ function conversation(row, open) {
       ? `<time datetime="${time.toISOString()}">${escape(dateFormat.format(time))}</time>`
       : "Data non disponibile";
   const content = row.summary_it?.trim();
+  const result = outcomes.get(row.outcome);
+  const awaiting = ["pending", "sending"].includes(row.notification_status);
+  const label =
+    result ||
+    (awaiting ? "Riepilogo in verifica" : content ? "Riepilogo storico" : "");
+  const action = result && row.action_required?.trim();
   return `<li><details${open ? " open" : ""}>
-<summary><strong>${escape(person || direction)}</strong><span>${person ? direction + " · " : ""}${when}</span></summary>
+<summary><strong>${escape(person || direction)}</strong><span>${person ? direction + " · " : ""}${when}${label ? " · " + label : ""}</span></summary>
 <p class="${content ? "summary-text" : "muted"}">${content ? escape(content) : "Riepilogo non disponibile."}</p>
+${action ? `<p class="summary-text"><strong>Prossima azione</strong> ${escape(action)}</p>` : ""}
 </details></li>`;
 }
 
