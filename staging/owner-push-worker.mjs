@@ -1,0 +1,176 @@
+// Synthetic staging only. No dial, media, Telnyx, production bindings or APNs.
+import { DurableObject } from "cloudflare:workers";
+import { syntheticOwnerCall } from "../scripts/owner-panel-fixture.mjs";
+import {
+  routeOwnerPanel,
+  ownerAuthorized,
+} from "../workers/voice/src/owner-panel.mjs";
+import { routeOwnerPush } from "../workers/voice/src/owner-push.mjs";
+import { ownerPushPending } from "../workers/voice/src/owner-push-dispatch.mjs";
+import { OwnerPushRegistry } from "../workers/voice/src/owner-push-registry.mjs";
+
+const internal = "https://owner-push.internal";
+const receipt = "/simulated-receipt";
+const uuid = "[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}";
+const internalCall = new RegExp("^/(demo|pending)/(" + uuid + ")$");
+const panelCall = new RegExp("^/owner/calls/(" + uuid + ")$");
+const response = (status) =>
+  new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+
+function stageMode(env) {
+  if (
+    env.OWNER_PUSH_DEMO !== "synthetic" ||
+    env.OWNER_CLARIFICATION_MODE !== "staging" ||
+    env.OWNER_PUSH_MODE !== "staging"
+  )
+    return null;
+  if (
+    env.OWNER_PUSH_TRANSPORT === "simulated" &&
+    !env.OWNER_PUSH_APPLE_PILOT &&
+    !env.OWNER_PUSH_DEVICE_PILOT_ARMED
+  )
+    return "simulated";
+  if (
+    env.OWNER_PUSH_TRANSPORT === "apple-device-pilot" &&
+    env.OWNER_PUSH_DEVICE_PILOT_ARMED === "one-synthetic-test" &&
+    env.OWNER_PUSH_APPLE_PILOT?.fetch
+  )
+    return "apple-device-pilot";
+  return null;
+}
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (!stageMode(env) || url.origin !== env.OWNER_PANEL_ORIGIN)
+      return response(404);
+    if (url.pathname === "/owner/diagnostics/simulated") {
+      if (!ownerAuthorized(request, env)) return response(401);
+      if (request.method !== "GET") return response(405);
+      const ns = env.OWNER_PUSH_REGISTRY;
+      return ns
+        .get(ns.idFromName("owner-push:primary"))
+        .fetch(internal + receipt);
+    }
+    return (
+      (await routeOwnerPush(request, env)) ??
+      (await routeOwnerPanel(request, env)) ??
+      response(404)
+    );
+  },
+};
+
+export class SimulatedPushRegistry extends OwnerPushRegistry {
+  constructor(ctx, env) {
+    // The default install has no egress binding. Arming a future pilot requires
+    // both an explicit independent switch and the dedicated one-shot adapter.
+    super(ctx, {
+      ...env,
+      OWNER_PUSH_TRANSPORT: stageMode(env) ?? "disabled",
+      OWNER_PUSH_APPLE_PILOT:
+        stageMode(env) === "apple-device-pilot"
+          ? env.OWNER_PUSH_APPLE_PILOT
+          : undefined,
+      OWNER_PUSH_SINK: {
+        async fetch(packet) {
+          if (
+            packet.url !== "https://web.push.apple.com/simulated" ||
+            packet.method !== "POST" ||
+            packet.headers.get("Content-Encoding") !== "aes128gcm" ||
+            packet.headers.get("TTL") !== "0"
+          )
+            return response(400);
+          const bytes = (await packet.arrayBuffer()).byteLength;
+          if (bytes <= 16 || bytes > 4096) return response(400);
+          await ctx.storage.transaction(async (tx) => {
+            const previous = await tx.get("demo-delivery");
+            await tx.put("demo-delivery", {
+              count: (previous?.count ?? 0) + 1,
+              lastEncryptedBytes: bytes,
+              ttl: 0,
+            });
+          });
+          return response(201);
+        },
+      },
+    });
+  }
+  async fetch(request) {
+    if (request.url === internal + receipt && request.method === "GET") {
+      const device = await super.fetch(new Request(internal + "/subscription"));
+      if (!device.ok) return response(503);
+      const { subscribed } = await device.json();
+      const stats = await this.storage.get("demo-delivery");
+      return Response.json(
+        {
+          subscribed,
+          count: stats?.count ?? 0,
+          lastEncryptedBytes: stats?.lastEncryptedBytes ?? null,
+          ttl: stats?.ttl ?? null,
+          lastNotifyStatus:
+            (await this.storage.get("demo-notify-status")) ?? null,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const result = await super.fetch(request);
+    if (request.url === internal + "/notify" && request.method === "POST")
+      await this.storage.put("demo-notify-status", result.status);
+    return result;
+  }
+}
+
+export class SyntheticPushCall extends DurableObject {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const match =
+      url.origin === internal ? internalCall.exec(url.pathname) : null;
+    if (match) {
+      const [, operation, id] = match;
+      if (!this.ctx.id.equals(this.env.VOICE_SESSIONS.idFromName(id)))
+        return response(404);
+      if (operation === "demo" && request.method === "POST") {
+        // The tombstone survives hibernation. No read or repeated POST may open
+        // a second question for a synthetic call that has already existed.
+        const created = await this.ctx.storage.transaction(async (tx) => {
+          if (await tx.get("created")) return false;
+          await tx.put("created", true);
+          return true;
+        });
+        if (!created) return response(409);
+        const stage = await syntheticOwnerCall(
+          this.env.OWNER_PANEL_ORIGIN,
+          this.env.OWNER_PANEL_SECRET,
+          id,
+          { realtime: true },
+        );
+        this.stage = stage;
+        Object.assign(stage.fixture.b.env, {
+          OWNER_PUSH_MODE: "staging",
+          OWNER_PUSH_REGISTRY: this.env.OWNER_PUSH_REGISTRY,
+        });
+        const work = stage.tool().then(() => stage.acknowledgeToolOutput());
+        this.ctx.waitUntil(work);
+        return response(204);
+      }
+      if (operation === "pending" && request.method === "GET") {
+        return response(
+          this.stage &&
+            ownerPushPending(
+              this.stage.fixture.b,
+              id,
+              request.headers.get("X-Owner-Decision"),
+            )
+            ? 204
+            : 410,
+        );
+      }
+      return response(405);
+    }
+    const panel = panelCall.exec(url.pathname);
+    if (url.origin !== this.env.OWNER_PANEL_ORIGIN || !panel)
+      return response(404);
+    if (!this.stage || this.stage.fixture.b.context.request_id !== panel[1])
+      return response(410);
+    return this.stage.serve(request);
+  }
+}
