@@ -12,6 +12,11 @@ const taskOutcomes = new Set([
 const recordedSummarySeparator = "\n\n";
 const uniqueOutbound =
   "(SELECT CASE WHEN COUNT(*) = 1 THEN MIN(id) END FROM outbound_requests WHERE conversation_id = c.id)";
+const maxTranscriptMessages = 160;
+const maxTranscriptBytes = 64 * 1024;
+const maxTranscriptTurnBytes = 6000;
+const maxTranscriptPageBytes = 512 * 1024;
+const maxSummaryInferences = 96;
 
 function failure(name) {
   const error = new Error(name);
@@ -19,9 +24,95 @@ function failure(name) {
   return error;
 }
 
+async function boundedJson(response, limit, errorName) {
+  const reader = response.body?.getReader();
+  if (!reader) throw failure(errorName);
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let body = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limit) {
+        void reader.cancel().catch(() => {});
+        throw failure(errorName);
+      }
+      body += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(body + decoder.decode());
+  } catch {
+    throw failure(errorName);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function sendSummaryEmail(env, payload, fetcher = fetch) {
+  if (!env.APPS_SCRIPT_URL || !env.NOTIFICATION_SECRET)
+    throw failure("ConfigurationMissing");
+  let endpoint;
+  try {
+    endpoint = new URL(env.APPS_SCRIPT_URL.trim());
+  } catch {
+    throw failure("InvalidScriptEndpoint");
+  }
+  if (
+    endpoint.origin !== "https://script.google.com" ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.hash ||
+    !/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(endpoint.pathname)
+  )
+    throw failure("InvalidScriptEndpoint");
+
+  const signal = AbortSignal.timeout(12000);
+  let response = await fetcher(endpoint.href, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...payload, token: env.NOTIFICATION_SECRET }),
+    redirect: "manual",
+    signal,
+  });
+  if ([301, 302, 303].includes(response.status)) {
+    const location = response.headers.get("location");
+    const target =
+      location && URL.canParse(location, endpoint)
+        ? new URL(location, endpoint)
+        : null;
+    void response.body?.cancel().catch(() => {});
+    if (
+      target?.origin !== "https://script.googleusercontent.com" ||
+      target.username ||
+      target.password ||
+      target.pathname !== "/macros/echo" ||
+      target.hash
+    )
+      throw failure("InvalidScriptRedirect");
+    // Only retrieve the response produced by Apps Script. Never forward the
+    // authenticated POST, including its secret or report, to a redirect.
+    response = await fetcher(target.href, {
+      method: "GET",
+      redirect: "manual",
+      signal,
+    });
+  }
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    if (response.status >= 300 && response.status < 400)
+      throw failure("InvalidScriptRedirect");
+    throw failure("EmailHTTPFailure");
+  }
+  return boundedJson(response, 32 * 1024, "SummaryDeliveryContractMismatch");
+}
+
 export async function fetchConversation(env, callId, fetcher = fetch) {
   if (!uuid.test(callId)) throw failure("InvalidConversationId");
   const messages = [];
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let omitted = false;
   for (let page = 1; page <= 20; page++) {
     const url = `https://api.telnyx.com/v2/ai/conversations/${encodeURIComponent(callId)}/messages?page%5Bnumber%5D=${page}&page%5Bsize%5D=100`;
     const r = await fetcher(url, {
@@ -31,7 +122,11 @@ export async function fetchConversation(env, callId, fetcher = fetch) {
     });
     if (r.status === 404) return noTranscript;
     if (!r.ok) throw failure("TranscriptLookupHTTPFailure");
-    const b = await r.json();
+    const b = await boundedJson(
+      r,
+      maxTranscriptPageBytes,
+      "TranscriptLookupFormatFailure",
+    );
     if (!Array.isArray(b.data)) throw failure("TranscriptLookupFormatFailure");
     if (
       b.data.some(
@@ -41,12 +136,30 @@ export async function fetchConversation(env, callId, fetcher = fetch) {
       )
     )
       throw failure("ConversationIdentityMismatch");
-    messages.push(...b.data);
+    for (const message of b.data) {
+      // Keep whole utterances so partial quotes cannot masquerade as complete
+      // evidence and label the transcript partial when material is omitted.
+      const size =
+        typeof message?.text === "string"
+          ? encoder.encode(message.text).byteLength
+          : 0;
+      if (size > maxTranscriptTurnBytes) {
+        omitted = true;
+        continue;
+      }
+      if (
+        messages.length >= maxTranscriptMessages ||
+        bytes + size > maxTranscriptBytes
+      )
+        return { messages, complete: false };
+      messages.push(message);
+      bytes += size;
+    }
     const total = b.meta?.total_pages;
     const validTotal =
       Number.isSafeInteger(total) &&
       (total > 0 || (total === 0 && page === 1 && !b.data.length));
-    if (validTotal && page >= total) return { messages, complete: true };
+    if (validTotal && page >= total) return { messages, complete: !omitted };
     // Without pagination metadata the provider's completeness is not provable.
     if (!validTotal && b.data.length < 100)
       return { messages, complete: false };
@@ -161,6 +274,7 @@ export async function prepareNotification(env, selected, options = {}) {
   const voiceEvidence = linked
     ? readVoiceEvidence(linked, row)
     : unknownEvidence;
+  let inferenceRequests = 0;
   const summary = await buildSummary(
     { ...row, summary_it: null },
     conversation.messages,
@@ -170,6 +284,9 @@ export async function prepareNotification(env, selected, options = {}) {
       persistedReport,
       infer: (system, input) => {
         if (Date.now() > deadline) throw failure("SummaryProcessingDeadline");
+        if (inferenceRequests >= maxSummaryInferences)
+          throw failure("SummaryInferenceBudgetExceeded");
+        inferenceRequests++;
         return options.infer
           ? options.infer(system, input)
           : infer(env, system, input);
@@ -235,7 +352,11 @@ async function getConversationDetails(env, callId, fetcher) {
   );
   if (r.status === 404) throw failure("ConversationNotIndexed");
   if (!r.ok) throw failure("TranscriptLookupHTTPFailure");
-  const raw = await r.json();
+  const raw = await boundedJson(
+    r,
+    maxTranscriptPageBytes,
+    "TranscriptLookupFormatFailure",
+  );
   const data = raw?.data ?? raw;
   return data?.id === callId ? data : null;
 }
@@ -294,10 +415,13 @@ export async function fetchVoiceEvidence(env, row, fetcher = fetch) {
 export function validateAcknowledgement(result, callId) {
   if (result?.error === "delivery_outcome_unknown")
     throw failure("SummaryDeliveryOutcomeUnknown");
+  if (result?.error === "invalid_v2_payload")
+    throw failure("SummaryDeliveryPayloadRejected");
   if (
     result?.ok !== true ||
     result?.version !== 2 ||
-    result?.call_id !== callId
+    result?.call_id !== callId ||
+    (result?.sent === true) === (result?.duplicate === true)
   )
     throw failure("SummaryDeliveryContractMismatch");
 }

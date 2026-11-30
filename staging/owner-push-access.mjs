@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { outboundOwnerApprovalId } from "../workers/security/outbound-consent.mjs";
 import { ownerPanelEnabled } from "../workers/voice/src/owner-clarification.mjs";
 import { sameSecret } from "../workers/voice/src/security.mjs";
 import {
@@ -22,6 +23,9 @@ const callPath =
 const cookieName = "__Host-ppa-owner-stage";
 const productionCookieName = "__Host-ppa-owner";
 const lifetime = 8 * 60 * 60;
+const sessionFields = /^(\d{1,12})\.([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/;
+const authenticatedSessionFields =
+  /^v3\.(\d{1,12})\.([a-f0-9-]{36})\.(bootstrap|[a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/;
 const privateHeaders = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
@@ -31,7 +35,9 @@ function privatePage(path) {
   return (
     [home, passwordPath, devicePath, notificationsPath, summariesPath].includes(
       path,
-    ) || callPath.test(path ?? "")
+    ) ||
+    callPath.test(path ?? "") ||
+    !!outboundOwnerApprovalId(path)
   );
 }
 
@@ -144,25 +150,54 @@ function signature(env, data, revision, production) {
     .digest("base64url");
 }
 
+function authenticatedSessionSignature(env, data, production) {
+  return createHmac("sha256", env.OWNER_PUSH_STORAGE_KEY)
+    .update(
+      `ppa/${production ? "production" : "staging"}/owner-session/v3\n${env.OWNER_PANEL_ORIGIN}\n${data}`,
+    )
+    .digest("base64url");
+}
+
 function presentedCookie(request, production) {
   const header = request.headers.get("Cookie") ?? "";
+  if (header.length > 8192) return null;
   const prefix = (production ? productionCookieName : cookieName) + "=";
   const cookies = header.split(";").map((part) => part.trim());
   const matches = cookies.filter((part) => part.startsWith(prefix));
   return matches.length === 1 ? matches[0].slice(prefix.length) : null;
 }
 
-function hasSession(token, env, revision, production) {
-  const parsed = /^(\d{1,12})\.([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/.exec(
-    token,
-  );
-  if (!parsed) return false;
-  const [, expires, id, mac] = parsed;
+function parseSession(token, env, production) {
+  if (!token || token.length > 160) return null;
+  const authenticated = authenticatedSessionFields.exec(token);
+  const parsed = authenticated ?? sessionFields.exec(token);
+  if (!parsed) return null;
+  const [, expires, id, marker, signed] = parsed;
   const second = Math.floor(Date.now() / 1000);
-  return (
-    Number(expires) > second &&
-    Number(expires) <= second + lifetime &&
-    sameSecret(mac, signature(env, expires + "." + id, revision, production))
+  const expiration = Number(expires);
+  if (expiration <= second || expiration > second + lifetime) return null;
+  if (authenticated) {
+    const expected = authenticatedSessionSignature(
+      env,
+      `${expires}.${id}.${marker}`,
+      production,
+    );
+    return sameSecret(signed, expected)
+      ? { revision: marker === "bootstrap" ? null : marker }
+      : null;
+  }
+  // Keep existing sessions valid during the transition. Once their full
+  // lifetime has elapsed, the deployment can disable this legacy lookup.
+  const cutoff = env.OWNER_SESSION_LEGACY_UNTIL;
+  if (cutoff && !(Date.parse(cutoff) > Date.now())) return null;
+  return { data: expires + "." + id, mac: marker };
+}
+
+function hasSession(parsed, env, revision, production) {
+  if ("revision" in parsed) return parsed.revision === revision;
+  return sameSecret(
+    parsed.mac,
+    signature(env, parsed.data, revision, production),
   );
 }
 
@@ -228,10 +263,10 @@ async function credentialResponse(env, operation, data) {
 }
 
 function sessionCookie(env, revision, production) {
-  const payload =
-    Math.floor(Date.now() / 1000) + lifetime + "." + crypto.randomUUID();
+  const expiry = Math.floor(Date.now() / 1000) + lifetime;
+  const payload = `${expiry}.${crypto.randomUUID()}.${revision ?? "bootstrap"}`;
   const name = production ? productionCookieName : cookieName;
-  return `${name}=${payload}.${signature(env, payload, revision, production)}; Max-Age=${lifetime}; Path=/; HttpOnly; Secure; SameSite=Strict`;
+  return `${name}=v3.${payload}.${authenticatedSessionSignature(env, payload, production)}; Max-Age=${lifetime}; Path=/; HttpOnly; Secure; SameSite=Strict`;
 }
 
 async function signIn(request, url, env, production) {
@@ -347,11 +382,15 @@ async function ownerAccess(request, url, env, production) {
     !(production && path === home + "status")
   )
     return request;
-  const token = presentedCookie(request, production);
-  const session = token && (await credentialResponse(env, "state"));
+  const parsed = parseSession(
+    presentedCookie(request, production),
+    env,
+    production,
+  );
+  const session = parsed && (await credentialResponse(env, "state"));
   let authenticated =
     session?.status === 200 &&
-    hasSession(token, env, session.revision, production);
+    hasSession(parsed, env, session.revision, production);
   const password = !production && !authenticated && readBasicPassword(request);
   if (password) {
     const result = await credentialResponse(env, "verify", {

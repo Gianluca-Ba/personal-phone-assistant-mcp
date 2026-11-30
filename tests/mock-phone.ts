@@ -1,12 +1,11 @@
 // Local test fixture only. No test ever contacts the production phone Worker.
-export default {
-  async fetch(
-    request: Request,
-    env: {
-      DB: D1Database;
-      LEGACY?: { describeTicket: Function; confirmTicket: Function };
-    },
-  ) {
+import { WorkerEntrypoint } from "cloudflare:workers";
+type MockEnv = {
+  DB: D1Database;
+  LEGACY?: { describeTicket: Function; confirmTicket: Function };
+};
+const mockPhone = {
+  async fetch(request: Request, env: MockEnv) {
     const u = new URL(request.url);
     if (u.pathname === "/__legacy") {
       const errors: string[] = [];
@@ -115,3 +114,47 @@ export default {
     return new Response("Not found", { status: 404 });
   },
 };
+export default mockPhone;
+
+export class PhoneOutbound extends WorkerEntrypoint<MockEnv> {
+  async createOutbound(input: {
+    destination_number: string;
+    language: string;
+    instructions: string;
+  }) {
+    const response = await mockPhone.fetch(
+      new Request("https://test.invalid/outbound/requests", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-create" },
+        body: JSON.stringify(input),
+      }),
+      this.env,
+    );
+    return {
+      status: response.status,
+      body: response.ok ? await response.json() : null,
+    };
+  }
+
+  async approveOutbound({
+    id,
+    proof,
+  }: {
+    id: string;
+    proof?: { signature: string };
+  }) {
+    if (!proof || !/^[A-Za-z0-9_-]{43}$/.test(proof.signature))
+      return { status: 403, body: null };
+    const response = await mockPhone.fetch(
+      new Request("https://test.invalid/outbound/requests/" + id + "/approve", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-approve" },
+      }),
+      this.env,
+    );
+    return {
+      status: response.status,
+      body: response.ok ? await response.json() : null,
+    };
+  }
+}

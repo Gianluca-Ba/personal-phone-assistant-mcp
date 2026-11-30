@@ -1,4 +1,5 @@
-import { createHmac, pbkdf2Sync } from "node:crypto";
+import { createHmac, pbkdf2 } from "node:crypto";
+import { promisify } from "node:util";
 import { sameSecret } from "../workers/voice/src/security.mjs";
 
 const internal = "https://owner-push.internal";
@@ -12,6 +13,7 @@ export const minOwnerPasswordLength = 20;
 const noStore = { "Cache-Control": "no-store" };
 const empty = (status) => new Response(null, { status, headers: noStore });
 const state = (revision) => Response.json({ revision }, { headers: noStore });
+const derivePassword = promisify(pbkdf2);
 
 function proof(env, purpose, text) {
   const scope =
@@ -21,15 +23,16 @@ function proof(env, purpose, text) {
     .digest("base64url");
 }
 
-function digest(password, salt, env) {
+async function digest(password, salt, env) {
   const peppered = proof(env, "password/v1", password);
-  return pbkdf2Sync(
+  const value = await derivePassword(
     peppered,
     Buffer.from(salt, "base64url"),
     600000,
     32,
     "sha256",
-  ).toString("base64url");
+  );
+  return value.toString("base64url");
 }
 
 function activeRecord(record, bootstrap) {
@@ -76,9 +79,9 @@ async function releaseAttempt(storage, attempt) {
   });
 }
 
-function matches(password, record, env) {
+async function matches(password, record, env) {
   return record
-    ? sameSecret(digest(password, record.salt, env), record.digest)
+    ? sameSecret(await digest(password, record.salt, env), record.digest)
     : sameSecret(password, env.OWNER_PANEL_SECRET);
 }
 
@@ -153,7 +156,7 @@ async function routePasswordInternal(request, storage, env) {
   const attempt = await takeAttempt(storage, input.source, env);
   if (!attempt) return empty(429);
   const current = activeRecord(await storage.get(verifierKey), bootstrap);
-  if (!matches(input.password, current, env)) return empty(401);
+  if (!(await matches(input.password, current, env))) return empty(401);
   await releaseAttempt(storage, attempt);
   if (operation === "verify") return state(current?.revision ?? null);
 
@@ -163,7 +166,7 @@ async function routePasswordInternal(request, storage, env) {
   const record = {
     revision: crypto.randomUUID(),
     salt,
-    digest: digest(input.newPassword, salt, env),
+    digest: await digest(input.newPassword, salt, env),
     bootstrap,
   };
   const changed = await storage.transaction(async (tx) => {

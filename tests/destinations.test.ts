@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { destinationAllowed } from "../workers/mcp/src/destinations";
 const standard = { OUTBOUND_DESTINATION_POLICY: "all_standard" };
 it.each([
-  "+818042887648",
+  "+818012345678",
   "+81364256814",
   "+819012345678",
   "+39066982",
@@ -49,9 +49,9 @@ it("all_standard ignores restrictive or malformed legacy allowlist Secrets", () 
 it("allowlist mode preserves private precedence and is the backward-compatible default", () => {
   const env = {
     OUTBOUND_ALLOWED_DESTINATIONS: '["+81364256814"]',
-    OUTBOUND_ALLOWED_DESTINATIONS_SECRET: '["+818042887648"]',
+    OUTBOUND_ALLOWED_DESTINATIONS_SECRET: '["+818012345678"]',
   };
-  expect(destinationAllowed("+818042887648", env)).toBe(true);
+  expect(destinationAllowed("+818012345678", env)).toBe(true);
   expect(destinationAllowed("+81364256814", env)).toBe(false);
   expect(
     destinationAllowed("+81364256814", {

@@ -9,6 +9,7 @@ import {
   routeProductionNotifications,
 } from "./notification-routes.mjs";
 import { routeConversationSummaries } from "./conversation-summaries.mjs";
+import { routeOutboundApproval } from "./outbound-approval.mjs";
 
 const noStore = {
   "Cache-Control": "no-store",
@@ -230,6 +231,8 @@ export default {
       });
     const access = await productionOwnerAccess(request, url, env);
     if (access instanceof Response) return access;
+    const approval = await routeOutboundApproval(access, url, env);
+    if (approval) return approval;
     const summaries = await routeConversationSummaries(access, url, env);
     if (summaries) return summaries;
     const notifications = await routeProductionNotifications(access, url, env);

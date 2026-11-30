@@ -78,14 +78,22 @@ function conversation(row, open) {
   const result = outcomes.get(row.outcome);
   const awaiting =
     !result && ["pending", "sending"].includes(row.notification_status);
-  const content = awaiting ? null : row.summary_it?.trim();
-  const label =
+  const review = row.notification_status === "review";
+  const content =
+    awaiting || (review && !result) ? null : row.summary_it?.trim();
+  const label = [
     result ||
-    (awaiting ? "Riepilogo in verifica" : content ? "Riepilogo storico" : "");
+      (awaiting ? "Riepilogo in verifica" : content ? "Riepilogo storico" : ""),
+    review && "Da verificare manualmente",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const action = result && row.action_required?.trim();
-  const emptyText = awaiting
-    ? "Il riepilogo comparirà dopo la verifica."
-    : "Riepilogo non disponibile.";
+  const emptyText = review
+    ? "Il riepilogo richiede una verifica manuale."
+    : awaiting
+      ? "Il riepilogo comparirà dopo la verifica."
+      : "Riepilogo non disponibile.";
   return `<li><details${open ? " open" : ""}>
 <summary><strong>${escape(person || direction)}</strong><span>${person ? direction + " · " : ""}${when}${label ? " · " + label : ""}</span></summary>
 <p class="${content ? "summary-text" : "muted"}">${content ? escape(content) : emptyText}</p>

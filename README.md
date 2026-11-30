@@ -1,16 +1,16 @@
 # Personal Phone Assistant — ChatGPT MCP
 
-Livello MCP/OAuth per l’assistente telefonico Telnyx già operativo. Il progetto non sostituisce né distribuisce `personal-phone-assistant`, non modifica Telnyx e non applica migrazioni alle tabelle D1 esistenti.
+Integrazione MCP/OAuth per l’assistente telefonico Telnyx. Le modifiche al Worker telefonico sono preparate dalla sorgente attiva con script che verificano le differenze.
 
-**Stato attuale:** outbound attivo con conferma nella conversazione. ChatGPT deve preparare la richiesta, mostrarne tutti i dettagli e attendere un nuovo messaggio esplicito prima di approvarla. Non servono firme o Terminale. Il backend verifica OAuth e integrità della richiesta, ma **non verifica che il nuovo messaggio umano sia stato ricevuto**. [Flusso e limiti](docs/outbound-execution.md).
+L’outbound richiede una conferma per ogni chiamata nel pannello autenticato. ChatGPT mostra i dettagli della richiesta e il link privato, poi avvia la chiamata dopo la conferma del proprietario. [Flusso e rollout](docs/outbound-execution.md).
 
 Endpoint: `https://personal-phone-assistant-mcp.barsaglini-gianluca.workers.dev/mcp`.
 
 ## Autenticazione e strumenti
 
-Il Worker auth gestisce Authorization Code, PKCE, discovery, DCR/CIMD, access token di 5 minuti e refresh di 30 giorni tramite `@cloudflare/workers-oauth-provider`. L’accesso iniziale OAuth continua a usare una pagina di login: è distinto dalla conferma delle telefonate, che non usa più pagine o link.
+Il Worker Auth gestisce Authorization Code, PKCE, discovery, DCR/CIMD e access token di cinque minuti. Il rinnovo richiede il consenso allo scope `offline_access`. Per i nuovi grant con `calls:execute` la finestra di rinnovo dura 24 ore.
 
-Il Worker MCP verifica token attraverso il binding `AUTH_SERVER`, identità `owner`, client OAuth, versione delle credenziali e scope. Non inviare mai i secret in chat. `OWNER_LOGIN_SECRET` resta su auth; `OUTBOUND_API_SECRET` e `OUTBOUND_APPROVAL_SECRET`, se configurati, restano su MCP e devono essere diversi.
+Il Worker MCP verifica il token attraverso il binding `AUTH_SERVER`, controllando identità `owner`, client OAuth, versione delle credenziali e scope. La chiave di firma delle conferme è configurata come Secret su Owner e Phone.
 
 | Strumento                  | Scope aggiuntivo | Comportamento                                                                         |
 | -------------------------- | ---------------- | ------------------------------------------------------------------------------------- |
@@ -25,9 +25,9 @@ Tutti gli strumenti richiedono anche lo scope base `calls:read`. I due strumenti
 
 ## Conferma per singola chiamata
 
-ChatGPT prepara la richiesta, presenta numero, lingua, obiettivo e istruzioni complete e attende un **nuovo messaggio esplicito** che approvi quella specifica chiamata. Solo dopo invoca `approve_outbound_request`, soggetto anche alla conferma nativa quando richiesta. Le istruzioni sono pubblicate dal server MCP, dai tool e nelle risposte di creazione; una copia riutilizzabile è in [istruzioni ChatGPT](docs/chatgpt-instructions.md).
+ChatGPT prepara la richiesta, presenta numero, lingua, obiettivo e istruzioni complete e attende un nuovo messaggio esplicito e la conferma nel pannello. Poi invoca `approve_outbound_request`, soggetto anche alla conferma nativa quando richiesta. [Istruzioni ChatGPT](docs/chatgpt-instructions.md).
 
-È una regola operativa del client, non un’attestazione crittografica. Il backend controlla identità OAuth, scope, snapshot, nonce, digest, scadenza, policy destinazioni, quota e anti-replay. Un chiamante OAuth autorizzato con i dati corretti può approvare anche se non ha seguito la conversazione: il backend non può rilevarlo. Non si richiedono firme, Terminale, messaggi inventati o metadati di consenso. [Procedura completa](docs/outbound-execution.md).
+Il messaggio in chat è una regola del client. Il backend verifica la conferma dal pannello, legata a identità, client, snapshot, nonce, digest e scadenza. Il Worker telefonico verifica la prova prima di acquisire la richiesta per l’invio. [Procedura completa](docs/outbound-execution.md).
 
 ## Controlli persistenti
 
@@ -45,11 +45,11 @@ La fixture `tests/mcp-gate-fixture.ts` modifica soltanto configurazione e scaden
 
 ## Configurazione attuale
 
-I due file Wrangler contengono gli ID già verificati del namespace `personal-phone-assistant-oauth-kv` e del database `phone-assistant-db` e i binding esistenti. Preview URL e osservabilità dei log sono disabilitate. `OUTBOUND_ENABLED=true` e `OUTBOUND_CONTRACT_VERIFIED=true` abilitano la sola preparazione. `OUTBOUND_EXECUTION_ENABLED=true` abilita il percorso di approvazione con la regola operativa `conversation-policy-v1` e la configurazione completa. Impostare false per disabilitare immediatamente gli invii. La modalità attiva è `all_standard`; il Secret `OUTBOUND_ALLOWED_DESTINATIONS_SECRET` è conservato ma ignorato in questa modalità. Il Worker telefonico mantiene i propri limiti indipendenti sulle destinazioni.
+I file Wrangler dichiarano i binding KV, D1 e Service Binding. `OUTBOUND_ENABLED=true` e `OUTBOUND_CONTRACT_VERIFIED=true` abilitano la preparazione. L'invio richiede anche `OUTBOUND_EXECUTION_ENABLED=true`, `OUTBOUND_CONFIRMATION_POLICY=owner-portal-v1` e le credenziali della conferma. La modalità `all_standard` applica le restrizioni configurate per numeri e prefissi.
 
 `SCHEMA_MAPPING` usa `calls.caller_number`, `calls.destination_number`, `calls.created_at`, `call_summaries.summary_it`, `call_summaries.action_required` e `outbound_requests.destination_number`. La data usata per filtri e ordinamento è `created_at` perché le chiamate esistenti avevano `started_at` nullo. Le query selezionano solo colonne realmente presenti tramite `PRAGMA table_info`; i callback token non vengono selezionati.
 
-Il contratto HTTP di sola preparazione è stato verificato in lettura sul codice del Worker telefonico, senza eseguire telefonate. L’adattatore attuale invia `{destination_number, language, instructions}` a `POST /outbound/requests` e si aspetta `{id: UUID, status: "pending_approval"}`. Il contratto è esercitato con un servizio simulato nei test; il collaudo reale di preparazione richiede la credenziale originale esatta. L’approvazione usa il secret separato e `POST /outbound/requests/{id}/approve`; è raggiungibile soltanto con configurazione completa e controlli sulla richiesta superati.
+La creazione e l’approvazione usano la Service Binding privata `PhoneOutbound`. Voice aggiorna lo stato tramite `PhoneVoice`. Il collaudo locale usa un dispatcher simulato.
 
 Per ispezionare lo schema usare esclusivamente query di lettura:
 

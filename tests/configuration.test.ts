@@ -53,7 +53,7 @@ it("configuration scripts accept JSONC, reject placeholders, and never target th
       JSON.stringify(configured),
     );
     expect(run("preflight.mjs").status).toBe(1);
-    configured.vars.OUTBOUND_CONFIRMATION_POLICY = "conversation-policy-v1";
+    configured.vars.OUTBOUND_CONFIRMATION_POLICY = "owner-portal-v1";
     writeFileSync(
       join(temp, "workers/mcp/wrangler.jsonc"),
       JSON.stringify(configured),

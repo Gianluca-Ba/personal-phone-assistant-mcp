@@ -57,6 +57,12 @@ export interface Principal {
 export interface OutboundEnv extends DestinationEnv {
   DB: D1Database;
   PHONE_API: Fetcher;
+  PHONE_OUTBOUND?: {
+    createOutbound(input: ReturnType<typeof creationBody>): Promise<PhoneReply>;
+    approveOutbound(
+      input: Omit<Snapshot, "state" | "attempted_at"> & { proof: OwnerProof },
+    ): Promise<PhoneReply>;
+  };
   OUTBOUND_GATE: DurableObjectNamespace<OutboundGate>;
   OWNER_TOKEN_VERSION: string;
   OUTBOUND_ENABLED?: string;
@@ -78,10 +84,46 @@ export type Snapshot = z.infer<typeof approveInput> & {
   state: string;
   attempted_at?: number;
 };
+const ownerProofSchema = z
+  .object({
+    approved_at: z.string().datetime({ precision: 3 }),
+    signature: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  })
+  .strict();
+export type OwnerProof = z.infer<typeof ownerProofSchema>;
+type PhoneReply = { status: number; body: unknown };
 const production =
   "https://personal-phone-assistant.barsaglini-gianluca.workers.dev";
+const ownerOrigin =
+  "https://personal-phone-assistant-owner.barsaglini-gianluca.workers.dev";
+const proofLifetimeMs = 5 * 60_000;
 export const enabled = (env: OutboundEnv) =>
   env.OUTBOUND_ENABLED === "true" && env.OUTBOUND_CONTRACT_VERIFIED === "true";
+export const usesOwnerApproval = (env: OutboundEnv) =>
+  env.OUTBOUND_CONFIRMATION_POLICY === "owner-portal-v1";
+export const outboundExecutionAvailable = (env: OutboundEnv) =>
+  enabled(env) &&
+  env.OUTBOUND_EXECUTION_ENABLED === "true" &&
+  (usesOwnerApproval(env)
+    ? !!env.PHONE_OUTBOUND
+    : env.OUTBOUND_CONFIRMATION_POLICY === "conversation-policy-v1" &&
+      !!env.OUTBOUND_APPROVAL_SECRET &&
+      env.OUTBOUND_APPROVAL_SECRET !== env.OUTBOUND_API_SECRET);
+export const ownerApprovalUrl = (id: string) =>
+  ownerOrigin + "/owner/approvazioni/" + id;
+const responseOk = (status: number) => status >= 200 && status < 300;
+function currentOwnerProof(proof: OwnerProof | undefined, snapshot: Snapshot) {
+  const at = proof ? Date.parse(proof.approved_at) : NaN;
+  const now = Date.now();
+  return (
+    !!proof &&
+    at >= snapshot.created_at &&
+    at <= now + 5_000 &&
+    now - at < proofLifetimeMs &&
+    at < snapshot.expires_at &&
+    now < snapshot.expires_at
+  );
+}
 function fail(code: string): never {
   throw new Error(code);
 }
@@ -155,7 +197,13 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     // Validate before creating an upstream row. Existing snapshots are never
     // renewed, even if the configuration changes after their creation.
     approvalTtl(this.env);
-    if (!this.env.OUTBOUND_API_SECRET || !this.allowed(input.destination))
+    const privateRoute = usesOwnerApproval(this.env);
+    if (
+      !(privateRoute
+        ? this.env.PHONE_OUTBOUND
+        : this.env.OUTBOUND_API_SECRET) ||
+      !this.allowed(input.destination)
+    )
       fail("DESTINATION_OR_CREDENTIAL_DENIED");
     const fingerprint = JSON.stringify({
       input,
@@ -178,19 +226,14 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     try {
       await this.quota(p, "create");
       const instructions = canonicalInstructions(input);
-      const response = await this.env.PHONE_API.fetch(
-        production + "/outbound/requests",
-        {
-          method: "POST",
-          redirect: "manual",
-          headers: {
-            Authorization: `Bearer ${this.env.OUTBOUND_API_SECRET}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(creationBody(input)),
-          signal: AbortSignal.timeout(15000),
-        },
-      );
+      const body = creationBody(input);
+      const response = privateRoute
+        ? await this.env.PHONE_OUTBOUND!.createOutbound(body)
+        : await this.legacyPhoneRequest(
+            "/outbound/requests",
+            this.env.OUTBOUND_API_SECRET!,
+            body,
+          );
       if ([400, 401, 413, 422].includes(response.status)) {
         // Verified upstream rejects these before INSERT. The same key can be
         // retried after fixing credentials/input; ambiguous outcomes stay locked.
@@ -201,13 +244,13 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
             : "CREATION_INPUT_REJECTED",
         );
       }
-      if (!response.ok) fail("CREATION_OUTCOME_UNKNOWN");
+      if (!responseOk(response.status)) fail("CREATION_OUTCOME_UNKNOWN");
       const payload = z
         .object({
           id: z.string().uuid(),
           status: z.literal("pending_approval"),
         })
-        .parse(await response.json());
+        .parse(response.body);
       const result = await this.env.OUTBOUND_GATE.get(
         this.env.OUTBOUND_GATE.idFromName(`approval:${payload.id}`),
       ).register(
@@ -315,17 +358,83 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     if (!this.allowed(row!.destination)) fail("DESTINATION_NOT_ALLOWED");
     return row!;
   }
-  // Waiting for a new explicit owner message is a client operational rule.
-  // OAuth authorizes the caller; MCP carries no independently verifiable proof
-  // that this conversational rule was followed. Never treat _meta as evidence.
+  private async legacyPhoneRequest(
+    path: string,
+    secret: string,
+    body?: ReturnType<typeof creationBody>,
+  ): Promise<PhoneReply> {
+    const response = await this.env.PHONE_API.fetch(production + path, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(body ? 15000 : 45000),
+    });
+    // Some rejects are deliberately plain text; only successful responses and
+    // provider preflight receipts need a JSON body.
+    const payload =
+      responseOk(response.status) || (response.status === 503 && !body)
+        ? await response.json()
+        : null;
+    return { status: response.status, body: payload };
+  }
+  async describeOwnerApproval(id: string) {
+    if (!usesOwnerApproval(this.env) || !outboundExecutionAvailable(this.env))
+      return null;
+    const snapshot = await this.ctx.storage.get<Snapshot>("snapshot");
+    if (
+      !snapshot ||
+      snapshot.id !== id ||
+      snapshot.state !== "pending_approval" ||
+      snapshot.expires_at <= Date.now()
+    )
+      return null;
+    const row = await this.pending(id);
+    if (
+      row.destination !== snapshot.destination ||
+      row.language !== snapshot.language ||
+      row.instructions !== snapshot.instructions
+    )
+      return null;
+    return snapshot;
+  }
+  async recordOwnerApproval(id: string, digest: string, raw: OwnerProof) {
+    const parsed = ownerProofSchema.safeParse(raw);
+    if (!parsed.success || !(await this.describeOwnerApproval(id)))
+      return false;
+    const proof = parsed.data;
+    return this.ctx.storage.transaction(async (storage) => {
+      const snapshot = await storage.get<Snapshot>("snapshot");
+      if (
+        !snapshot ||
+        snapshot.id !== id ||
+        snapshot.request_digest !== digest ||
+        snapshot.state !== "pending_approval" ||
+        !currentOwnerProof(proof, snapshot) ||
+        (await storage.get("execution"))
+      )
+        return false;
+      await storage.put("ownerApproval", proof);
+      return true;
+    });
+  }
   async approve(raw: z.infer<typeof approveInput>, p: Principal) {
     const input = approveInput.parse(raw);
     this.authorize(p, "calls:execute");
     if (this.env.OUTBOUND_EXECUTION_ENABLED !== "true")
       fail("OUTBOUND_APPROVAL_DISABLED");
     this.configured();
-    if (this.env.OUTBOUND_CONFIRMATION_POLICY !== "conversation-policy-v1")
+    const privateRoute = usesOwnerApproval(this.env);
+    if (
+      !privateRoute &&
+      this.env.OUTBOUND_CONFIRMATION_POLICY !== "conversation-policy-v1"
+    )
       fail("INVALID_CONFIRMATION_POLICY");
+    if (privateRoute && !this.env.PHONE_OUTBOUND)
+      fail("PRIVATE_OUTBOUND_BINDING_REQUIRED");
     const snapshot = await this.ctx.storage.get<Snapshot>("snapshot");
     if (!snapshot) fail("REQUEST_NOT_BOUND");
     const s = snapshot!;
@@ -353,13 +462,18 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       row.instructions !== s.instructions
     )
       fail("REQUEST_CHANGED");
-    if (
-      !this.env.OUTBOUND_APPROVAL_SECRET ||
-      this.env.OUTBOUND_APPROVAL_SECRET === this.env.OUTBOUND_API_SECRET
-    )
+    if (!privateRoute && !outboundExecutionAvailable(this.env))
       fail("SEPARATE_APPROVAL_CREDENTIAL_REQUIRED");
+    if (
+      privateRoute &&
+      !currentOwnerProof(
+        await this.ctx.storage.get<OwnerProof>("ownerApproval"),
+        s,
+      )
+    )
+      fail("OWNER_CONFIRMATION_REQUIRED");
     await this.quota(p, "approve");
-    await this.ctx.storage.transaction(async (storage) => {
+    const proof = await this.ctx.storage.transaction(async (storage) => {
       const current = await storage.get<Snapshot>("snapshot");
       if (
         !current ||
@@ -368,31 +482,40 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
       )
         fail("ALREADY_SUBMITTED_OR_UNKNOWN");
       if (current.expires_at <= Date.now()) fail("APPROVAL_EXPIRED");
+      const ownerProof = privateRoute
+        ? await storage.get<OwnerProof>("ownerApproval")
+        : undefined;
+      if (privateRoute && !currentOwnerProof(ownerProof, current))
+        fail("OWNER_CONFIRMATION_REQUIRED");
       await storage.put("execution", { id: s.id, state: "submitting" });
       await storage.put("snapshot", {
         ...current,
         state: "submitting",
         attempted_at: Date.now(),
       });
+      if (privateRoute) await storage.delete("ownerApproval");
+      return ownerProof;
     });
     await this.audit("SUBMITTING");
     let preflightReason: string | undefined;
     try {
-      const response = await this.env.PHONE_API.fetch(
-        `${production}/outbound/requests/${s.id}/approve`,
-        {
-          method: "POST",
-          redirect: "manual",
-          headers: {
-            Authorization: `Bearer ${this.env.OUTBOUND_APPROVAL_SECRET}`,
-          },
-          signal: AbortSignal.timeout(45000),
-        },
-      );
+      const response = privateRoute
+        ? await this.env.PHONE_OUTBOUND!.approveOutbound({
+            ...input,
+            owner: s.owner,
+            clientId: s.clientId,
+            created_at: s.created_at,
+            expires_at: s.expires_at,
+            proof: proof!,
+          })
+        : await this.legacyPhoneRequest(
+            `/outbound/requests/${s.id}/approve`,
+            this.env.OUTBOUND_APPROVAL_SECRET!,
+          );
       // The trusted Phone service binding emits this receipt only before its
       // single provider POST. Independently corroborate its exact primary row.
       if (response.status === 503) {
-        const refusal = preflightRejection.parse(await response.json());
+        const refusal = preflightRejection.parse(response.body);
         if (refusal.id !== s.id) throw new Error("preflight receipt mismatch");
         const evidence = await this.env.DB.withSession("first-primary")
           .prepare(
@@ -403,14 +526,14 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
         if (!evidence) throw new Error("preflight state mismatch");
         preflightReason = refusal.code;
       } else {
-        if (!response.ok) throw new Error("upstream");
+        if (!responseOk(response.status)) throw new Error("upstream");
         const accepted = z
           .object({
             id: z.string().uuid(),
             status: z.literal("dialing"),
             destination_number: number,
           })
-          .parse(await response.json());
+          .parse(response.body);
         if (
           accepted.id !== s.id ||
           accepted.destination_number !== s.destination
@@ -495,6 +618,15 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
     return {
       id: s.id,
       state,
+      ...(state === "pending_approval" && usesOwnerApproval(this.env)
+        ? {
+            owner_approval_url: ownerApprovalUrl(s.id),
+            owner_confirmation_recorded: currentOwnerProof(
+              await this.ctx.storage.get<OwnerProof>("ownerApproval"),
+              s,
+            ),
+          }
+        : {}),
       ...(state === "calling" || state === "submitted"
         ? this.ownerPanel(s)
         : {}),

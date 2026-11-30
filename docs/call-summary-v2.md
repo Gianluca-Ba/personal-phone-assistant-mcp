@@ -37,6 +37,8 @@ D1's atomic claim prevents competing executions of the same summary row. Google 
 
 MailApp has no provider idempotency key. To avoid duplicates across an uncertain crash, the script persists `sending_v2` before sending, then `yes` after success, under the script lock. If sending or acknowledgement is uncertain, automatic re-sending is blocked and the Worker records `SummaryDeliveryOutcomeUnknown`. This favors avoiding duplicates over guaranteed delivery. The operator must reconcile the exact call against Sent mail before manually changing that notification's property/status; never blindly clear the guard. This is not an exactly-once delivery guarantee.
 
+The Worker sends the report only to the configured Apps Script origin and retrieves a redirected response with a new credential-free GET to the Google content origin. It requires an explicit sent or duplicate acknowledgement. An uncertain or permanently rejected delivery goes into manual review. Transient failures do so after twelve attempts. The private panel shows that state and retains any validated report already available.
+
 ## Deployment and rollback
 
 For an existing v2 deployment, use `upgradePhoneSummary` from `scripts/patch-phone-summary.mjs` against the active Phone source snapshot. It updates the notification claim and sender and rejects unrecognized source. Confirm that the protected source and existing bindings still match before publishing. The current Apps Script v2 deployment already supports this payload. Restore the saved Worker version if delivery or health checks regress.

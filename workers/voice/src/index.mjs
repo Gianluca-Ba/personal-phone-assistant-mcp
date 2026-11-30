@@ -1,3 +1,4 @@
+import { readBoundedBody } from "../../security/read-bounded-body.mjs";
 import { routeOwnerPush } from "./owner-push.mjs";
 import { ownerPushPending } from "./owner-push-dispatch.mjs";
 import { routeOwnerPanel } from "./owner-panel.mjs";
@@ -11,6 +12,16 @@ import {
   parseState,
 } from "./security.mjs";
 const reply = (body, status = 200) => Response.json(body, { status });
+// VOICE_BOUNDED_INGRESS_V1
+async function boundedVoiceBody(request, limit) {
+  try {
+    return await readBoundedBody(request, limit);
+  } catch (error) {
+    return error instanceof RangeError
+      ? reply({ error: "Payload too large" }, 413)
+      : reply({ error: "Invalid request body" }, 400);
+  }
+}
 const ready = (env) =>
   env.VOICE_EXECUTION_ENABLED === "true" &&
   env.PREWARM_BEFORE_DIAL === "true" &&
@@ -96,15 +107,15 @@ export default {
         return reply({ error: "Unauthorized" }, 401);
       if (!ready(env))
         return reply({ error: "Voice control disabled or incomplete" }, 503);
-      const raw = await request.text();
-      if (raw.length > 8192) return reply({ error: "Payload too large" }, 413);
+      const raw = await boundedVoiceBody(request, 8192);
+      if (typeof raw !== "string") return raw;
       let b;
       try {
         b = JSON.parse(raw);
       } catch {
         return reply({ error: "Invalid request" }, 400);
       }
-      if (!uuid.test(b.request_id ?? ""))
+      if (!uuid.test(b?.request_id ?? ""))
         return reply({ error: "Invalid request" }, 400);
       return env.VOICE_SESSIONS.get(
         env.VOICE_SESSIONS.idFromName(b.request_id),
@@ -115,9 +126,8 @@ export default {
       });
     }
     if (url.pathname === "/webhooks/telnyx" && request.method === "POST") {
-      const raw = await request.text();
-      if (raw.length > 262144)
-        return reply({ error: "Payload too large" }, 413);
+      const raw = await boundedVoiceBody(request, 262144);
+      if (typeof raw !== "string") return raw;
       if (!validSignature(request.headers, raw, env.TELNYX_PUBLIC_KEY))
         return reply({ error: "Invalid signature" }, 403);
       let event;
@@ -147,8 +157,8 @@ export default {
       });
     }
     if (url.pathname === "/insights" && request.method === "POST") {
-      const raw = await request.text();
-      if (raw.length > 262144) return reply({ error: "Too large" }, 413);
+      const raw = await boundedVoiceBody(request, 262144);
+      if (typeof raw !== "string") return raw;
       if (!validSignature(request.headers, raw, env.TELNYX_PUBLIC_KEY))
         return reply({ error: "Invalid signature" }, 403);
       let body;
@@ -313,9 +323,10 @@ export class VoiceSession {
           !ready(this.env)
         )
           return reply({ error: "Unauthorized" }, 401);
-        const result = await this.bridge.register(await request.json());
-        if (result.ok) await this.state.storage.setAlarm(Date.now() + 86400000);
-        return result;
+        const payload = await request.json();
+        // Registration can persist the request before prewarm succeeds.
+        await this.state.storage.setAlarm(Date.now() + 86400000);
+        return await this.bridge.register(payload);
       }
       if (url.pathname === "/webhooks/telnyx") {
         const raw = await request.text();

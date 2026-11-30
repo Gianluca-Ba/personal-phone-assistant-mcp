@@ -37,11 +37,19 @@ if (auth.vars.OWNER_TOKEN_VERSION !== mcp.vars.OWNER_TOKEN_VERSION)
 if (
   !["false", "true"].includes(mcp.vars.OUTBOUND_EXECUTION_ENABLED) ||
   (mcp.vars.OUTBOUND_EXECUTION_ENABLED === "true" &&
-    mcp.vars.OUTBOUND_CONFIRMATION_POLICY !== "conversation-policy-v1")
+    mcp.vars.OUTBOUND_CONFIRMATION_POLICY !== "owner-portal-v1")
 )
-  fail(
-    "Execution requires the explicit conversation-policy-v1 operational policy.",
-  );
+  fail("Execution requires the authenticated owner-portal-v1 policy.");
+if (
+  mcp.vars.OUTBOUND_ENABLED === "true" &&
+  !mcp.services.some(
+    (binding) =>
+      binding.binding === "PHONE_OUTBOUND" &&
+      binding.service === "personal-phone-assistant" &&
+      binding.entrypoint === "PhoneOutbound",
+  )
+)
+  fail("Outbound requires the private PhoneOutbound service binding.");
 const policy = mcp.vars.OUTBOUND_DESTINATION_POLICY ?? "allowlist";
 const approvalTtl = mcp.vars.OUTBOUND_APPROVAL_TTL_MINUTES ?? "10";
 if (

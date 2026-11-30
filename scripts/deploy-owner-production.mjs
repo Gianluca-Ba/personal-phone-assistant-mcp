@@ -8,6 +8,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -26,6 +27,8 @@ const directory = join(
 const config = resolve("workers/owner/wrangler.jsonc");
 const secretFile = join(directory, "worker-secrets.json");
 const passwordFile = join(directory, "owner-password");
+const approvalKeyFile = join(directory, "outbound-owner-proof");
+const approvalSecretName = "OUTBOUND_OWNER_PROOF_SECRET";
 const wrangler = resolve("node_modules/wrangler/bin/wrangler.js");
 const baseSecrets = ["OWNER_PANEL_SECRET", "OWNER_PUSH_STORAGE_KEY"];
 const vapidSecrets = [
@@ -131,9 +134,12 @@ async function run() {
   const origin = "https://" + name + "." + subdomain + ".workers.dev";
   const path = "/workers/scripts/" + name;
   const current = await read(path + "/settings");
+  let existingSettings;
   function verify(settings, allowLegacy = false) {
     const binding = (n) => settings.bindings.find((b) => b.name === n);
     const push = !!binding("OWNER_PUSH_TEST_ENABLED");
+    const approval = binding("MCP_OWNER_APPROVAL");
+    const cutoff = binding("OWNER_SESSION_LEGACY_UNTIL");
     assert.ok(
       push || allowLegacy,
       "Owner notifications are not enabled in this version",
@@ -145,8 +151,25 @@ async function run() {
       "OWNER_PORTAL_MODE",
       "OWNER_PUSH_REGISTRY",
       ...(push ? ["OWNER_PUSH_TEST_ENABLED", ...secretNames] : baseSecrets),
+      ...(approval ? ["MCP_OWNER_APPROVAL", approvalSecretName] : []),
+      ...(cutoff ? ["OWNER_SESSION_LEGACY_UNTIL"] : []),
     ];
     assert.deepEqual(settings.bindings.map((b) => b.name).sort(), names.sort());
+    if (!allowLegacy)
+      assert.ok(
+        approval && cutoff,
+        "Owner approval or session transition configuration missing",
+      );
+    if (cutoff) {
+      assert.equal(cutoff.type, "plain_text");
+      assert.ok(Number.isFinite(Date.parse(cutoff.text)));
+    }
+    if (approval) {
+      assert.equal(approval.type, "service");
+      assert.equal(approval.service, "personal-phone-assistant-mcp");
+      assert.equal(approval.entrypoint, "OwnerApprovalServer");
+      assert.equal(binding(approvalSecretName)?.type, "secret_text");
+    }
     assert.equal(binding("OWNER_PORTAL_MODE")?.text, "production");
     assert.equal(binding("OWNER_PANEL_ORIGIN")?.text, origin);
     assert.equal(binding("OWNER_LIVE_DECISIONS")?.text, "false");
@@ -167,7 +190,8 @@ async function run() {
     assert.notEqual(settings.logpush, true);
   }
   if (current.ok) {
-    verify((await current.json()).result, action === "--deploy");
+    existingSettings = (await current.json()).result;
+    verify(existingSettings, action === "--deploy");
     if (action === "--deploy")
       assert.ok(
         existsSync(secretFile),
@@ -176,14 +200,49 @@ async function run() {
   } else assert.equal(current.status, 404);
   if (action === "--deploy") {
     prepareSecrets();
-    cli([
-      "deploy",
-      "--config",
-      config,
-      "--secrets-file",
-      secretFile,
-      "--no-autoconfig",
-    ]);
+    const file = lstatSync(approvalKeyFile);
+    assert.ok(
+      file.isFile() && (file.mode & 0o077) === 0,
+      "Owner approval key file must be private",
+    );
+    const approvalKey = readFileSync(approvalKeyFile, "utf8").trim();
+    assert.ok(
+      /^[A-Za-z0-9_-]{43}$/.test(approvalKey),
+      "Invalid owner approval key",
+    );
+    const secrets = JSON.parse(readFileSync(secretFile, "utf8"));
+    assert.ok(
+      Object.values(secrets).every((value) => value !== approvalKey),
+      "Owner approval signing key must be dedicated",
+    );
+    const cutoff =
+      existingSettings?.bindings.find(
+        (binding) => binding.name === "OWNER_SESSION_LEGACY_UNTIL",
+      )?.text ?? new Date(Date.now() + 8.5 * 3600_000).toISOString();
+    const uploadFile = secretFile + "." + randomBytes(8).toString("hex");
+    writeFileSync(
+      uploadFile,
+      JSON.stringify({
+        ...secrets,
+        [approvalSecretName]: approvalKey,
+      }),
+      { mode: 0o600, flag: "wx" },
+    );
+    try {
+      cli([
+        "deploy",
+        "--config",
+        config,
+        "--keep-vars",
+        "--var",
+        "OWNER_SESSION_LEGACY_UNTIL:" + cutoff,
+        "--secrets-file",
+        uploadFile,
+        "--no-autoconfig",
+      ]);
+    } finally {
+      unlinkSync(uploadFile);
+    }
   }
   verify(await expectResult(path + "/settings"));
   const result = await expectResult(path + "/deployments");

@@ -8,10 +8,11 @@ export default {
       REAL: DurableObjectNamespace;
       CREATION: DurableObjectNamespace;
       STANDARD: DurableObjectNamespace;
+      SECURE: DurableObjectNamespace;
     },
   ) {
     const input = (await request.json()) as {
-      target: "fixture" | "real" | "create-only" | "standard";
+      target: "fixture" | "real" | "create-only" | "standard" | "secure";
       name: string;
       method: string;
       args: unknown[];
@@ -31,13 +32,15 @@ export default {
     if (!allowed.includes(input.method))
       return new Response("Invalid method", { status: 400 });
     const ns =
-      input.target === "standard"
-        ? env.STANDARD
-        : input.target === "create-only"
-          ? env.CREATION
-          : input.target === "real"
-            ? env.REAL
-            : env.FIXTURE;
+      input.target === "secure"
+        ? env.SECURE
+        : input.target === "standard"
+          ? env.STANDARD
+          : input.target === "create-only"
+            ? env.CREATION
+            : input.target === "real"
+              ? env.REAL
+              : env.FIXTURE;
     const stub = ns.get(ns.idFromName(input.name)) as unknown as Record<
       string,
       (...args: unknown[]) => Promise<unknown>

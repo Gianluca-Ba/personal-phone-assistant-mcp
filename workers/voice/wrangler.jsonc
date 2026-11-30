@@ -19,6 +19,11 @@
   ],
   "services": [
     { "binding": "PHONE_API", "service": "personal-phone-assistant" },
+    {
+      "binding": "PHONE_STATUS",
+      "service": "personal-phone-assistant",
+      "entrypoint": "PhoneVoice",
+    },
   ],
   "vars": {
     "VOICE_EXECUTION_ENABLED": "false",

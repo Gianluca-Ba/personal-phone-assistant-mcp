@@ -3158,6 +3158,17 @@ export class VoiceBridge {
     );
   }
   async callback(status, duration) {
+    if (this.env.PHONE_STATUS) {
+      const result = await this.env.PHONE_STATUS.updateOutboundStatus({
+        request_id: this.context.request_id,
+        call_id: this.context.call_id,
+        status,
+        duration,
+        callback_token: this.context.callback_token,
+      });
+      if (result.status !== 200) throw Error("Status delivery failed");
+      return;
+    }
     const fields = new URLSearchParams({
       CallSid: this.context.call_id,
       CallStatus: status,

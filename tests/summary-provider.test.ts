@@ -1,6 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-const { prepareNotification, validateAcknowledgement } = await import(
+const {
+  fetchConversation,
+  prepareNotification,
+  sendSummaryEmail,
+  validateAcknowledgement,
+} = await import(
   new URL("../workers/notifications/src/provider.mjs", import.meta.url).href
 );
 
@@ -108,7 +113,114 @@ const offlineInfer = async () => {
   throw new Error("offline");
 };
 
+describe("notification boundaries", () => {
+  const env = {
+    APPS_SCRIPT_URL: "https://script.google.com/macros/s/test/exec",
+    NOTIFICATION_SECRET: "test-shared-secret",
+  };
+
+  it("uses the approved content host only to retrieve the acknowledgement", async () => {
+    const requests: { url: string; init?: RequestInit }[] = [];
+    const ack = await sendSummaryEmail(
+      env,
+      { token: "caller-supplied", call_id: callId, summary: "A report" },
+      async (url: string, init?: RequestInit) => {
+        requests.push({ url, init });
+        if (requests.length === 1)
+          return new Response(null, {
+            status: 302,
+            headers: {
+              location: "https://script.googleusercontent.com/macros/echo?a=b",
+            },
+          });
+        return Response.json({
+          ok: true,
+          version: 2,
+          call_id: callId,
+          sent: true,
+        });
+      },
+    );
+    expect(requests.map(({ init }) => init?.method)).toEqual(["POST", "GET"]);
+    expect(requests[0].url).toBe(env.APPS_SCRIPT_URL);
+    expect(JSON.parse(String(requests[0].init?.body)).token).toBe(
+      env.NOTIFICATION_SECRET,
+    );
+    expect(requests[1].init).toMatchObject({ redirect: "manual" });
+    expect(requests[1].init?.body).toBeUndefined();
+    expect(requests[1].init?.headers).toBeUndefined();
+    expect(requests[1].init?.signal).toBe(requests[0].init?.signal);
+    expect(() => validateAcknowledgement(ack, callId)).not.toThrow();
+  });
+
+  it.each([
+    [302, "https://example.invalid/macros/echo", "InvalidScriptRedirect"],
+    [
+      307,
+      "https://script.googleusercontent.com/macros/echo",
+      "InvalidScriptRedirect",
+    ],
+  ])(
+    "stops an unexpected redirect (%s) after one request",
+    async (status, url, name) => {
+      let calls = 0;
+      await expect(
+        sendSummaryEmail(env, { call_id: callId }, async () => {
+          calls++;
+          return new Response(null, { status, headers: { location: url } });
+        }),
+      ).rejects.toMatchObject({ name });
+      expect(calls).toBe(1);
+    },
+  );
+
+  it("marks transcripts partial when the received message budget is exceeded", async () => {
+    const data = Array.from({ length: 161 }, (_, index) => ({
+      id: String(index),
+      role: "user",
+      text: "A retained message.",
+    }));
+    const result = await fetchConversation(
+      { TELNYX_API_KEY: "test" },
+      callId,
+      async () => Response.json({ data, meta: { total_pages: 1 } }),
+    );
+    expect(result.messages).toHaveLength(160);
+    expect(result.complete).toBe(false);
+  });
+});
+
 describe("shared notification and dashboard summary", () => {
+  it("limits inference requests before falling back to original turns", async () => {
+    const { db, env, claimed } = notificationDb();
+    let inferences = 0;
+    try {
+      const { fetcher } = telnyxMock();
+      const prepared = await prepareNotification(env, claimed(), {
+        fetcher: async (url: string, init?: RequestInit) =>
+          url.endsWith("/messages?page%5Bnumber%5D=1&page%5Bsize%5D=100")
+            ? Response.json({
+                data: Array.from({ length: 100 }, (_, index) => ({
+                  id: String(index),
+                  conversation_id: callId,
+                  role: "user",
+                  text: "A retained message.",
+                })),
+                meta: { total_pages: 1 },
+              })
+            : fetcher(url, init),
+        infer: async () => {
+          inferences++;
+          throw new Error("Offline inference");
+        },
+      });
+      expect(inferences).toBe(96);
+      expect(prepared.text).toContain("A retained message.");
+    } finally {
+      db.close();
+    }
+  });
+
   it("uses the actual outbound call date when a report is imported later", async () => {
     const { db, env, claimed } = notificationDb();
     try {
@@ -164,7 +276,7 @@ describe("shared notification and dashboard summary", () => {
         });
         expect(() =>
           validateAcknowledgement(
-            { ok: true, version: 2, call_id: callId },
+            { ok: true, version: 2, call_id: callId, duplicate: true },
             callId,
           ),
         ).not.toThrow();

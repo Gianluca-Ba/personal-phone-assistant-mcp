@@ -13,11 +13,16 @@ const {
 } = await import(
   new URL("../workers/notifications/src/summary.mjs", import.meta.url).href
 );
-const { fetchConversation, validateAcknowledgement } = await import(
-  new URL("../workers/notifications/src/provider.mjs", import.meta.url).href
-);
+const { fetchConversation, sendSummaryEmail, validateAcknowledgement } =
+  await import(
+    new URL("../workers/notifications/src/provider.mjs", import.meta.url).href
+  );
 const { patchPhoneSummary } = await import(
   new URL("../scripts/patch-phone-summary.mjs", import.meta.url).href
+);
+const { hardenPhoneNotificationEgress } = await import(
+  new URL("../scripts/patch-phone-notification-egress.mjs", import.meta.url)
+    .href
 );
 const row = {
   call_id: "fixture-call-0001",
@@ -285,6 +290,12 @@ describe("Call Summary v2", () => {
     expect(() => validateAcknowledgement({ ok: true }, "id")).toThrow();
     expect(() =>
       validateAcknowledgement({ ok: true, version: 2, call_id: "id" }, "id"),
+    ).toThrow();
+    expect(() =>
+      validateAcknowledgement(
+        { ok: true, version: 2, call_id: "id", sent: true },
+        "id",
+      ),
     ).not.toThrow();
   });
 });
@@ -506,10 +517,12 @@ describe("Real minimal excerpts from 25 October (not reconstructed transcripts)"
 
 describe("Worker notification transaction", () => {
   async function sender() {
-    const source = patchPhoneSummary(
-      readFileSync("tests/fixtures/phone-notifications.original.mjs", "utf8"),
-      "./provider.mjs",
-    ).source.replace(/^import[^\n]+\n/, "");
+    const source = hardenPhoneNotificationEgress(
+      patchPhoneSummary(
+        readFileSync("tests/fixtures/phone-notifications.original.mjs", "utf8"),
+        "./provider.mjs",
+      ).source,
+    ).replace(/^import[^\n]+\n/, "");
     const { DatabaseSync } = await import("node:sqlite");
     const sqlite = new DatabaseSync(":memory:");
     sqlite.exec(`
@@ -529,10 +542,17 @@ describe("Worker notification transaction", () => {
         html: "<!doctype html><p>Clean report</p>",
       }),
       validateAcknowledgement,
+      sendSummaryEmail: (env: any, payload: any) =>
+        sendSummaryEmail(env, payload, ctx.fetch),
       fetch: async (_: any, init: any) => {
         const data = JSON.parse(init.body);
         delivered.push(data);
-        return Response.json({ ok: true, version: 2, call_id: data.call_id });
+        return Response.json({
+          ok: true,
+          version: 2,
+          call_id: data.call_id,
+          sent: true,
+        });
       },
     };
     vm.createContext(ctx);
@@ -599,6 +619,43 @@ describe("Worker notification transaction", () => {
       s.sqlite.close();
     }
   });
+  it("parks uncertain or repeatedly failing deliveries for manual review", async () => {
+    const s = await sender();
+    try {
+      s.ctx.fetch = async () =>
+        Response.json({ ok: false, error: "delivery_outcome_unknown" });
+      const uncertain = { ...row, id: "uncertain" };
+      expect(await s.send(uncertain)).toBe("review");
+      expect(await s.send(uncertain)).toBe("skipped");
+      s.sqlite
+        .prepare(
+          "INSERT INTO call_summaries VALUES (?, ?, 'pending', 11, NULL, NULL)",
+        )
+        .run("repeated", row.call_id);
+      s.ctx.fetch = async () => new Response(null, { status: 503 });
+      expect(await s.send({ ...row, id: "repeated" })).toBe("review");
+      expect(
+        s.sqlite
+          .prepare(
+            "SELECT notification_status, notification_next_attempt_at, notification_last_error FROM call_summaries ORDER BY id",
+          )
+          .all(),
+      ).toEqual([
+        {
+          notification_status: "review",
+          notification_next_attempt_at: null,
+          notification_last_error: "EmailHTTPFailure",
+        },
+        {
+          notification_status: "review",
+          notification_next_attempt_at: null,
+          notification_last_error: "SummaryDeliveryOutcomeUnknown",
+        },
+      ]);
+    } finally {
+      s.sqlite.close();
+    }
+  });
   it.each([true, false])(
     "an outdated sender cannot finalize or reset a newer lease (acknowledged=%s)",
     async (acknowledged) => {
@@ -609,7 +666,12 @@ describe("Worker notification transaction", () => {
             "UPDATE call_summaries SET notification_attempts = 2, notification_next_attempt_at = datetime('now','+9 minutes')",
           );
           if (!acknowledged) throw new Error("simulated transport failure");
-          return Response.json({ ok: true, version: 2, call_id: row.call_id });
+          return Response.json({
+            ok: true,
+            version: 2,
+            call_id: row.call_id,
+            sent: true,
+          });
         };
         expect(await s.send({ ...row, id: "old-attempt" })).toBe("skipped");
         expect(

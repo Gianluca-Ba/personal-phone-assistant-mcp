@@ -10,6 +10,8 @@ import type {
 import type { OutboundGate as FixtureGate } from "./mcp-gate-fixture";
 import { login } from "./support";
 const secret = "test-owner-secret-32-characters-minimum";
+const ownerOrigin = "https://owner-test.example";
+const ownerPassword = "local-test-portal-password-only";
 const base = parse(readFileSync("workers/mcp/wrangler.jsonc", "utf8"));
 const vars = {
   ...base.vars,
@@ -17,6 +19,7 @@ const vars = {
   OUTBOUND_DESTINATION_POLICY: "allowlist",
   OUTBOUND_ENABLED: "true",
   OUTBOUND_EXECUTION_ENABLED: "true",
+  OUTBOUND_CONFIRMATION_POLICY: "conversation-policy-v1",
   OUTBOUND_CONTRACT_VERIFIED: "true",
   OUTBOUND_ALLOWED_DESTINATIONS: '["+819012345678"]',
   OUTBOUND_RATE_LIMIT_PER_HOUR: "100",
@@ -66,11 +69,61 @@ const harness = createTestHarness({
     },
     {
       config: {
+        ...base,
+        name: "secure-gate",
+        main: "workers/mcp/src/index.ts",
+        vars: {
+          ...vars,
+          OUTBOUND_CONFIRMATION_POLICY: "owner-portal-v1",
+          OUTBOUND_API_SECRET: "",
+          OUTBOUND_APPROVAL_SECRET: "",
+        },
+      },
+    },
+    {
+      config: {
+        name: "secure-owner",
+        main: "workers/owner/src/index.mjs",
+        compatibility_date: "2026-10-01",
+        compatibility_flags: ["nodejs_compat"],
+        d1_databases: base.d1_databases,
+        vars: {
+          OWNER_PANEL_ORIGIN: ownerOrigin,
+          OWNER_PORTAL_MODE: "production",
+          OWNER_PANEL_SECRET: ownerPassword + "-minimum-length-43_____",
+          OWNER_PUSH_STORAGE_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+          OUTBOUND_OWNER_PROOF_SECRET:
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI",
+        },
+        durable_objects: {
+          bindings: [
+            { name: "OWNER_PUSH_REGISTRY", class_name: "OwnerPortalRegistry" },
+          ],
+        },
+        migrations: [
+          { tag: "v1", new_sqlite_classes: ["OwnerPortalRegistry"] },
+        ],
+        services: [
+          {
+            binding: "MCP_OWNER_APPROVAL",
+            service: "secure-gate",
+            entrypoint: "OwnerApprovalServer",
+          },
+        ],
+      },
+    },
+    {
+      config: {
         name: "gate-driver",
         main: "tests/gate-driver.ts",
         compatibility_date: "2026-10-01",
         durable_objects: {
           bindings: [
+            {
+              name: "SECURE",
+              class_name: "OutboundGate",
+              script_name: "secure-gate",
+            },
             {
               name: "STANDARD",
               class_name: "OutboundGate",
@@ -130,7 +183,8 @@ let env: Awaited<ReturnType<typeof mcp.getEnv>>, realEnv: OutboundEnv;
 const driver = harness.getWorker("gate-driver");
 function stub(
   name: string,
-  target: "fixture" | "real" | "create-only" | "standard" = "fixture",
+  target:
+    "fixture" | "real" | "create-only" | "standard" | "secure" = "fixture",
 ) {
   return new Proxy(
     {},
@@ -193,6 +247,64 @@ beforeAll(async () => {
   );
 }, 60000);
 afterAll(() => harness.close());
+
+it("requires an authenticated owner confirmation before the private Phone dispatch", async () => {
+  const details = {
+    ...input(),
+    instructions: "Confermare la disponibilità <prima di riservare>",
+  };
+  const snapshot: Snapshot = await stub(
+    `create:${actor.userId}:${actor.clientId}:${details.request_key}`,
+    "secure",
+  ).create(details, actor);
+  const control = stub(`approval:${snapshot.id}`, "secure");
+  const previousCount = (await stats()).approve ?? 0;
+  await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
+    "OWNER_CONFIRMATION_REQUIRED",
+  );
+  expect((await stats()).approve ?? 0).toBe(previousCount);
+
+  const panel = harness.getWorker("secure-owner");
+  const path = "/owner/approvazioni/" + snapshot.id;
+  const unauthenticated = await panel.fetch(ownerOrigin + path, {
+    redirect: "manual",
+  });
+  expect(unauthenticated.status).toBe(303);
+  const login = await panel.fetch(ownerOrigin + "/owner/accesso", {
+    method: "POST",
+    redirect: "manual",
+    headers: { Origin: ownerOrigin },
+    body: new URLSearchParams({
+      username: "owner",
+      password: ownerPassword + "-minimum-length-43_____",
+      next: path,
+    }),
+  });
+  expect(login.status).toBe(303);
+  expect(login.headers.get("Location")).toBe(path);
+  const cookie = login.headers.get("Set-Cookie")!.split(";")[0];
+  const page = await panel.fetch(ownerOrigin + path, {
+    headers: { Cookie: cookie },
+  });
+  expect(page.status).toBe(200);
+  expect(await page.text()).toContain("&lt;prima di riservare&gt;");
+  const confirm = await panel.fetch(ownerOrigin + path, {
+    method: "POST",
+    headers: { Cookie: cookie, Origin: ownerOrigin },
+    body: new URLSearchParams({ digest: snapshot.request_digest }),
+  });
+  expect(confirm.status).toBe(200);
+  expect(await confirm.text()).toContain("Conferma registrata");
+  expect((await stats()).approve ?? 0).toBe(previousCount);
+  expect(await control.approve(approve(snapshot), actor)).toMatchObject({
+    id: snapshot.id,
+    state: "submitted",
+  });
+  await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
+    "ALREADY_SUBMITTED_OR_UNKNOWN",
+  );
+  expect((await stats()).approve).toBe(previousCount + 1);
+});
 it("duplicates reserve one creation and bind exact immutable details without URLs", async () => {
   const details = input();
   const g = stub(`create:owner:test-client:${details.request_key}`);
@@ -653,11 +765,9 @@ it("steps up the same OAuth client from read to write and execute using complete
   expect(approvalTool.inputSchema.properties).not.toHaveProperty(
     "consent_signature",
   );
+  expect(approvalTool.description).toContain("explicit owner approval in chat");
   expect(approvalTool.description).toContain(
-    "NEW explicit owner message approving this EXACT request",
-  );
-  expect(approvalTool.description).toContain(
-    "not independently verified by the backend",
+    "confirmation in the authenticated owner panel",
   );
   expect(approvalTool.annotations.destructiveHint).toBe(true);
   expect(
@@ -989,7 +1099,7 @@ it("a 202 dispatch_unknown response stays unknown and cannot be resubmitted", as
 
 it("all_standard prepares Japanese mobile and landline requests despite a different private allowlist, without calling", async () => {
   const before = await stats();
-  for (const destination of ["+818042887648", "+81364256814"]) {
+  for (const destination of ["+819012345678", "+81364256814"]) {
     const details = { ...input(), destination };
     const g = stub(
       `create:owner:test-client:${details.request_key}`,
