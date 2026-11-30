@@ -273,14 +273,20 @@ try {
   await deepLink.goto(origin + target);
   assert.equal(new URL(deepLink.url()).pathname, "/owner/accesso");
   await completeLogin(deepLink, target);
-  await deepLink
-    .getByLabel("La tua domanda per l’interlocutore")
-    .fill("Il totale include tutte le spese?");
+  const responseFor = (choice) => (r) =>
+    r.request().method() === "POST" &&
+    new URL(r.url()).pathname === target &&
+    new URLSearchParams(r.request().postData()).get("choice") === choice;
+  const [typing] = await Promise.all([
+    deepLink.waitForResponse(responseFor("typing")),
+    deepLink
+      .getByLabel("La tua domanda per l’interlocutore")
+      .fill("Il totale include tutte le spese?"),
+  ]);
+  assert.equal(typing.status(), 200);
+  assert.ok((await typing.json()).remainingMs > 118000);
   const [accepted] = await Promise.all([
-    deepLink.waitForResponse(
-      (r) =>
-        r.request().method() === "POST" && new URL(r.url()).pathname === target,
-    ),
+    deepLink.waitForResponse(responseFor("custom")),
     deepLink.getByRole("button", { name: "Invia la tua domanda" }).click(),
   ]);
   assert.equal(accepted.status(), 303);
