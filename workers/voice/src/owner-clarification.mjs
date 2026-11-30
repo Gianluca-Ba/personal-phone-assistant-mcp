@@ -1,3 +1,4 @@
+import { queueOwnerPush } from "./owner-push-dispatch.mjs";
 import { SOFT_CLOSE_AFTER_MS } from "./contract.mjs";
 
 const OWNER_DECISION_MS = 30000;
@@ -210,6 +211,7 @@ export async function handleClarificationTool(bridge, item, args) {
     if (result) {
       gate.toolCallId = item.call_id;
       bridge.suppressCurrentResponse("owner_clarification");
+      queueOwnerPush(bridge);
       const decision = await result;
       if (
         gate.ended ||

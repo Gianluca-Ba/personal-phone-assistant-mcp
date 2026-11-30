@@ -1,3 +1,5 @@
+import { routeOwnerPush } from "./owner-push.mjs";
+import { ownerPushPending } from "./owner-push-dispatch.mjs";
 import { routeOwnerPanel } from "./owner-panel.mjs";
 import { mediaFailure, PreflightError } from "./transport-health.mjs";
 import { probePreflight } from "./preflight-probe.mjs";
@@ -29,6 +31,15 @@ const uuid = /^[a-f0-9-]{36}$/;
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (
+      url.pathname === "/owner" ||
+      (url.pathname.startsWith("/owner/") &&
+        !url.pathname.startsWith("/owner/calls/"))
+    )
+      return (
+        (await routeOwnerPush(request, env)) ??
+        reply({ error: "Not found" }, 404)
+      );
     if (url.pathname.startsWith("/owner/calls/"))
       return (
         (await routeOwnerPanel(request, env)) ??
@@ -205,6 +216,22 @@ export class VoiceSession {
   async fetch(request) {
     const url = new URL(request.url);
     try {
+      if (
+        url.origin === "https://owner-push.internal" &&
+        url.pathname.startsWith("/pending/") &&
+        request.method === "GET"
+      )
+        return new Response(null, {
+          status:
+            this.env.OWNER_PUSH_MODE === "staging" &&
+            ownerPushPending(
+              this.bridge,
+              url.pathname.slice("/pending/".length),
+              request.headers.get("X-Owner-Decision"),
+            )
+              ? 204
+              : 410,
+        });
       if (url.pathname.startsWith("/owner/calls/"))
         return (
           (await routeOwnerPanel(request, this.env, this)) ??

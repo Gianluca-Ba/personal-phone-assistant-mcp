@@ -12,7 +12,7 @@ const headers = {
 function response(text, status, extra = {}) {
   return new Response(text, { status, headers: { ...headers, ...extra } });
 }
-function authorized(request, env) {
+export function ownerAuthorized(request, env) {
   const value = request.headers.get("Authorization") ?? "";
   if (!value.startsWith("Basic ") || value.length > 1024) return false;
   try {
@@ -106,7 +106,7 @@ export async function routeOwnerPanel(request, env, session = null) {
       ))
   )
     return response("Not found", 404);
-  if (!authorized(request, env))
+  if (!ownerAuthorized(request, env))
     return response("Accedi come proprietario.", 401, {
       "WWW-Authenticate":
         'Basic realm="Pannello proprietario staging", charset="UTF-8"',
