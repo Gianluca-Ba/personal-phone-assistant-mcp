@@ -60,7 +60,7 @@ export function patchPhoneAudit(source) {
     `  if (response === null) {
     await db.prepare("UPDATE outbound_requests SET status='failed', last_error='approval_expired_before_dispatch', completed_at=CURRENT_TIMESTAMP WHERE id=? AND status='dialing'")
       .bind(requestId).run();
-    return reply({ error: "Approval expired before dispatch" }, 410);
+    return reply({ id: requestId, status: "not_dispatched", phase: "approval_deadline", code: "approval_expired_before_dispatch" }, 410);
   }
 
   if (response.status >= 500 || response.status === 408 || response.status === 409 || response.status >= 300 && response.status < 400) {
@@ -72,6 +72,10 @@ export function patchPhoneAudit(source) {
   if (!response.ok) {
     await db.prepare(\`
       UPDATE outbound_requests`,
+  );
+  replace(
+    '      return reply({error:"Guarded outbound voice unavailable"}, 503);',
+    '      return reply({id:requestId,status:"not_dispatched",phase:"voice_preflight",code:"voice_controller_unavailable"}, 503);',
   );
   replace(
     `        completed_at = CURRENT_TIMESTAMP

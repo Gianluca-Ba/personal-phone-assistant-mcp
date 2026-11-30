@@ -194,14 +194,20 @@ const preflightRejection = z
   .object({
     id: z.string().uuid(),
     status: z.literal("not_dispatched"),
-    phase: z.literal("voice_preflight"),
+    phase: z.enum(["voice_preflight", "approval_deadline"]),
     code: z.enum([
       "provider_insufficient_credit",
       "credit_check_unavailable",
       "voice_controller_unavailable",
+      "approval_expired_before_dispatch",
     ]),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ phase, code }) =>
+      (phase === "approval_deadline") ===
+      (code === "approval_expired_before_dispatch"),
+  );
 export class OutboundGate extends DurableObject<OutboundEnv> {
   private async loadSnapshot() {
     return this.ctx.storage.transaction(async (storage) => {
@@ -657,8 +663,16 @@ export class OutboundGate extends DurableObject<OutboundEnv> {
           .safeParse(response.body).success
       ) {
         preflightReason = "outbound_language_unavailable";
-      } else if (response.status === 503) {
+      } else if (
+        response.status === 503 ||
+        (privateRoute && response.status === 410)
+      ) {
         const refusal = preflightRejection.parse(response.body);
+        if (
+          (response.status === 410) !==
+          (refusal.phase === "approval_deadline")
+        )
+          throw new Error("preflight phase mismatch");
         if (refusal.id !== s.id) throw new Error("preflight receipt mismatch");
         const evidence = await this.env.DB.withSession("first-primary")
           .prepare(

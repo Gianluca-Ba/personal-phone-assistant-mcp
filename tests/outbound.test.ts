@@ -249,14 +249,23 @@ beforeAll(async () => {
 }, 60000);
 afterAll(() => harness.close());
 
-it.each([false, true])(
+it.each(["submitted", "language", "expired"])(
   "requires owner confirmation before dispatch and handles a deterministic Phone refusal (%s)",
-  async (phoneRefuses) => {
+  async (result) => {
+    const error = {
+      submitted: "",
+      language: "OUTBOUND_LANGUAGE_UNAVAILABLE",
+      expired: "APPROVAL_NOT_DISPATCHED_APPROVAL_EXPIRED_BEFORE_DISPATCH",
+    }[result];
+    const inputFlag = {
+      submitted: "",
+      language: " MOCK_REJECT_GUARDED_LANGUAGE",
+      expired: " MOCK_EXPIRED_PRE_DISPATCH",
+    }[result];
     const details = {
       ...input(),
       instructions:
-        "Confermare la disponibilità <prima di riservare>" +
-        (phoneRefuses ? " MOCK_REJECT_GUARDED_LANGUAGE" : ""),
+        "Confermare la disponibilità <prima di riservare>" + inputFlag,
     };
     const snapshot: Snapshot = await stub(
       `create:${actor.userId}:${actor.clientId}:${details.request_key}`,
@@ -301,12 +310,13 @@ it.each([false, true])(
     expect(confirm.status).toBe(200);
     expect(await confirm.text()).toContain("Conferma registrata");
     expect((await stats()).approve ?? 0).toBe(previousCount);
-    if (phoneRefuses) {
+    if (error) {
       await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
-        "OUTBOUND_LANGUAGE_UNAVAILABLE",
+        error,
       );
       expect(await control.status(actor)).toMatchObject({
-        state: "not_dispatched",
+        state: result === "expired" ? "failed" : "not_dispatched",
+        control_state: "not_dispatched",
       });
     } else {
       expect(await control.approve(approve(snapshot), actor)).toMatchObject({
@@ -317,9 +327,7 @@ it.each([false, true])(
     await expect(control.approve(approve(snapshot), actor)).rejects.toThrow(
       "ALREADY_SUBMITTED_OR_UNKNOWN",
     );
-    expect((await stats()).approve ?? 0).toBe(
-      previousCount + (phoneRefuses ? 0 : 1),
-    );
+    expect((await stats()).approve ?? 0).toBe(previousCount + (error ? 0 : 1));
   },
 );
 it("rejects languages outside the opted-in guarded route before reserving a request", async () => {

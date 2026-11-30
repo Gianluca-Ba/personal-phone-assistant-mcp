@@ -152,6 +152,23 @@ export class PhoneOutbound extends WorkerEntrypoint<MockEnv> {
       .first<{ instructions: string }>();
     if (row?.instructions.includes("MOCK_REJECT_GUARDED_LANGUAGE"))
       return { status: 422, body: { code: "OUTBOUND_LANGUAGE_UNAVAILABLE" } };
+    if (row?.instructions.includes("MOCK_EXPIRED_PRE_DISPATCH")) {
+      const code = "approval_expired_before_dispatch";
+      await this.env.DB.prepare(
+        "UPDATE outbound_requests SET status='failed', last_error=?, completed_at=CURRENT_TIMESTAMP WHERE id=?",
+      )
+        .bind(code, id)
+        .run();
+      return {
+        status: 410,
+        body: {
+          id,
+          status: "not_dispatched",
+          phase: "approval_deadline",
+          code,
+        },
+      };
+    }
     const response = await mockPhone.fetch(
       new Request("https://test.invalid/outbound/requests/" + id + "/approve", {
         method: "POST",
