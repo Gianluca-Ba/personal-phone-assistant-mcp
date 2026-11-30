@@ -112,18 +112,24 @@ export function utc(value) {
   );
   return Number.isFinite(d.valueOf()) ? d.toISOString() : null;
 }
+/** @type {Intl.DateTimeFormatOptions} */
+const tokyoDateOptions = {
+  timeZone: "Asia/Tokyo",
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+};
+const tokyoDate = new Intl.DateTimeFormat("it-IT", tokyoDateOptions);
+const tokyoDateAndTime = new Intl.DateTimeFormat("it-IT", {
+  ...tokyoDateOptions,
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
 export function jst(value) {
   const iso = utc(value);
   return iso
-    ? new Intl.DateTimeFormat("it-IT", {
-        timeZone: "Asia/Tokyo",
-        day: "2-digit",
-        month: "2-digit",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        hourCycle: "h23",
-      }).format(new Date(iso)) + " JST"
+    ? tokyoDateAndTime.format(new Date(iso)) + " JST"
     : "Data non disponibile";
 }
 const unique = (a) => [
@@ -930,7 +936,12 @@ Only the other party's substantive replies establish an outcome. Ignore greeting
     version: 2,
     call_id: row.call_id,
     direction: row.direction === "outbound" ? "outbound" : "inbound",
-    occurred_at: utc(row.started_at || sources[0]?.time || row.created_at),
+    occurred_at:
+      utc(row.started_at) ??
+      utc(row.outbound_started_at) ??
+      utc(row.outbound_answered_at) ??
+      sources.find((turn) => turn.time)?.time ??
+      utc(row.created_at),
     duration_seconds:
       Number.isFinite(Number(row.duration_seconds)) &&
       row.duration_seconds != null
@@ -978,7 +989,11 @@ const turnLabel = (t) =>
   ]
     .filter(Boolean)
     .join(" — ");
-export function renderSummary(raw, { test = false } = {}) {
+/**
+ * @param {{ test?: boolean, preparedAt?: string }} [options]
+ */
+export function renderSummary(raw, options = {}) {
+  const { test = false, preparedAt } = options;
   const s = SummaryV2.parse(raw),
     esc = escapeHtml;
   const labels = {
@@ -987,18 +1002,42 @@ export function renderSummary(raw, { test = false } = {}) {
     unresolved: "Non risolta",
     failed: "Non riuscita",
   };
-  const badge = labels[s.task_outcome],
-    date = jst(s.occurred_at);
+  const badge = labels[s.task_outcome];
+  const callTime = utc(s.occurred_at);
+  const preparationTime = utc(preparedAt);
+  const recovered =
+    callTime &&
+    preparationTime &&
+    Date.parse(preparationTime) - Date.parse(callTime) >= 24 * 60 * 60 * 1000;
   const duration =
     s.duration_seconds == null
       ? "Durata non disponibile"
       : `${Math.floor(s.duration_seconds / 60)} min ${s.duration_seconds % 60} s`;
+  const callDate = callTime
+    ? `Chiamata del ${jst(callTime)}`
+    : "Data della chiamata non disponibile";
+  const dateLines = [`${callDate} · ${duration}`];
+  if (preparationTime)
+    dateLines.push(`Preparato per l’invio il ${jst(preparationTime)}`);
   const heading =
     s.counterpart ||
     (s.direction === "outbound" ? "Chiamata in uscita" : "Chiamata in entrata");
+  const subjectText = [
+    test ? "TEST — Call Summary v2" : null,
+    recovered
+      ? `Riepilogo recuperato — ${tokyoDate.format(new Date(callTime))}`
+      : null,
+    heading,
+    s.title_it,
+  ]
+    .filter(Boolean)
+    .join(" — ")
+    .replace(/[\r\n]/g, " ");
+  // The sender accepts at most 240 UTF-16 units. Keep the prefix and avoid splitting a surrogate pair.
   const subject =
-    (test ? "TEST — Call Summary v2 — " : "") +
-    `${heading} — ${s.title_it}`.replace(/[\r\n]/g, " ");
+    subjectText.length > 240
+      ? subjectText.slice(0, 239).replace(/[\uD800-\uDBFF]$/, "") + "…"
+      : subjectText;
   const title =
     s.transcript.availability === "available"
       ? "Conversation Transcript — English Translation"
@@ -1014,7 +1053,7 @@ export function renderSummary(raw, { test = false } = {}) {
   const textBody = [
     test ? "TEST — Call Summary v2" : "Personal Phone Assistant",
     heading,
-    `${date} · ${duration}`,
+    ...dateLines,
     badge,
     s.title_it,
     s.summary_it,
@@ -1028,7 +1067,7 @@ export function renderSummary(raw, { test = false } = {}) {
     .join("\n\n");
   const paragraph = (content, style = "") =>
     `<p style="margin:0 0 16px;line-height:1.65;${style}">${esc(content)}</p>`;
-  const html = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head><body style="margin:0;background:#f3f4f6;color:#20252b;font-family:Arial,Helvetica,sans-serif"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#fff;border:1px solid #e4e7eb;border-radius:16px"><tr><td style="padding:28px 24px"><p style="margin:0 0 24px;font-size:12px;letter-spacing:1.5px;color:#56616c">${test ? "TEST — CALL SUMMARY V2" : "PERSONAL PHONE ASSISTANT"}</p><h1 style="font-size:24px;line-height:1.3;margin:0 0 8px">${esc(heading)}</h1>${paragraph(`${date} · ${duration}`, "font-size:13px;color:#56616c")}<p style="margin:24px 0 12px;font-size:12px;color:#355264">${esc(badge)}</p><h2 style="font-size:21px;line-height:1.35;margin:0 0 12px">${esc(s.title_it)}</h2>${paragraph(s.summary_it)}${s.next_action ? `<div style="border-left:3px solid #355264;padding-left:16px;margin:24px 0"><h2 style="font-size:14px;margin:0 0 8px">Prossima azione</h2>${paragraph(s.next_action)}</div>` : ""}<div lang="en" style="border-top:1px solid #e4e7eb;padding-top:24px;margin-top:28px"><h2 style="font-size:16px;margin:0 0 16px">${esc(title)}</h2>${subtitle ? paragraph(subtitle, "font-size:13px;color:#56616c") : ""}${s.transcript.turns.map((t) => `<div style="margin-bottom:18px"><p style="font-size:11px;font-weight:bold;color:#56616c;margin:0 0 5px">${esc(turnLabel(t))}</p>${paragraph(t.english, "font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere")}</div>`).join("")}</div><p style="border-top:1px solid #e4e7eb;padding-top:20px;margin:24px 0 0;font-size:11px;color:#56616c">Personal Phone Assistant · Rif. ${esc(s.call_id.slice(0, 8))}</p></td></tr></table></td></tr></table></body></html>`;
+  const html = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head><body style="margin:0;background:#f3f4f6;color:#20252b;font-family:Arial,Helvetica,sans-serif"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#fff;border:1px solid #e4e7eb;border-radius:16px"><tr><td style="padding:28px 24px"><p style="margin:0 0 24px;font-size:12px;letter-spacing:1.5px;color:#56616c">${test ? "TEST — CALL SUMMARY V2" : "PERSONAL PHONE ASSISTANT"}</p><h1 style="font-size:24px;line-height:1.3;margin:0 0 8px">${esc(heading)}</h1>${dateLines.map((line) => paragraph(line, "font-size:13px;color:#56616c")).join("")}<p style="margin:24px 0 12px;font-size:12px;color:#355264">${esc(badge)}</p><h2 style="font-size:21px;line-height:1.35;margin:0 0 12px">${esc(s.title_it)}</h2>${paragraph(s.summary_it)}${s.next_action ? `<div style="border-left:3px solid #355264;padding-left:16px;margin:24px 0"><h2 style="font-size:14px;margin:0 0 8px">Prossima azione</h2>${paragraph(s.next_action)}</div>` : ""}<div lang="en" style="border-top:1px solid #e4e7eb;padding-top:24px;margin-top:28px"><h2 style="font-size:16px;margin:0 0 16px">${esc(title)}</h2>${subtitle ? paragraph(subtitle, "font-size:13px;color:#56616c") : ""}${s.transcript.turns.map((t) => `<div style="margin-bottom:18px"><p style="font-size:11px;font-weight:bold;color:#56616c;margin:0 0 5px">${esc(turnLabel(t))}</p>${paragraph(t.english, "font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere")}</div>`).join("")}</div><p style="border-top:1px solid #e4e7eb;padding-top:20px;margin:24px 0 0;font-size:11px;color:#56616c">Personal Phone Assistant · Rif. ${esc(s.call_id.slice(0, 8))}</p></td></tr></table></td></tr></table></body></html>`;
   return {
     version: 2,
     call_id: s.call_id,

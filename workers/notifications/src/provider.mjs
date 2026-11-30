@@ -72,6 +72,7 @@ async function loadClaimedSummary(db, selected) {
              COALESCE(unixepoch(c.ended_at), unixepoch(c.created_at))
                BETWEEN unixepoch('now','-30 minutes') AND unixepoch() AS recent_call,
              o.id AS outbound_request_id, o.status AS outbound_status, o.instructions,
+             o.started_at AS outbound_started_at, o.answered_at AS outbound_answered_at,
              COALESCE(o.duration_seconds,
                CASE WHEN unixepoch(c.ended_at) >= unixepoch(c.started_at)
                     THEN unixepoch(c.ended_at) - unixepoch(c.started_at) END) AS duration_seconds
@@ -176,7 +177,9 @@ export async function prepareNotification(env, selected, options = {}) {
     },
   );
   summary.title_it = summary.title_it.replace(/\s+/g, " ").trim();
-  const message = renderSummary(summary);
+  const message = renderSummary(summary, {
+    preparedAt: new Date().toISOString(),
+  });
   await persistPreparedSummary(db, row, summary, Boolean(persistedReport));
   return message;
 }

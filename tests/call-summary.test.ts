@@ -198,6 +198,49 @@ describe("Call Summary v2", () => {
     expect(jst("2026-10-25T18:30:00Z")).toContain("26/10/2026");
     expect(utc("no date")).toBeNull();
   });
+  it("dates recovered subjects and both body formats in Tokyo time", async () => {
+    const summary = await buildSummary(
+      { ...row, started_at: "2026-11-23T16:00:00Z" },
+      [],
+      {},
+    );
+    const preparedAt = "2026-11-30T04:21:15Z";
+    const p = renderSummary(summary, { preparedAt });
+    expect(p.subject).toBe(
+      `Riepilogo recuperato — 24/11/2026 — Chiamata in uscita — ${summary.title_it}`,
+    );
+    for (const body of [p.html.replace(/<[^>]+>/g, " "), p.text]) {
+      expect(body).toMatch(/Chiamata del[^\n]*24\/11\/2026[^\n]*01:00 JST/);
+      expect(body).toMatch(
+        /Preparato per l’invio il[^\n]*30\/11\/2026[^\n]*13:21 JST/,
+      );
+    }
+    expect(p.created_at).toBe(summary.occurred_at);
+    expect(renderSummary(summary, { preparedAt, test: true }).subject).toBe(
+      `TEST — Call Summary v2 — ${p.subject}`,
+    );
+  });
+  it("labels a summary when exactly 24 hours have elapsed and leaves unknown dates unlabelled", async () => {
+    const summary = await buildSummary(
+      { ...row, started_at: "2026-11-23T16:00:00Z" },
+      [],
+      {},
+    );
+    const ordinary = `Chiamata in uscita — ${summary.title_it}`;
+    expect(
+      renderSummary(summary, { preparedAt: "2026-11-24T15:59:59.999Z" })
+        .subject,
+    ).toBe(ordinary);
+    expect(
+      renderSummary(summary, { preparedAt: "2026-11-24T16:00:00Z" }).subject,
+    ).toBe(`Riepilogo recuperato — 24/11/2026 — ${ordinary}`);
+    expect(
+      renderSummary(
+        { ...summary, occurred_at: null },
+        { preparedAt: "2026-11-30T04:21:15Z" },
+      ).subject,
+    ).toBe(ordinary);
+  });
   it("uses email tables, inline styles, no original instructions or active content", async () => {
     const s = await buildSummary(
       { ...row, instructions: "SECRET TASK" },
@@ -318,6 +361,45 @@ describe("Notification delivery deduplication", () => {
     expect(g.send(p).ok).toBe(false);
     expect(g.send(p).error).toBe("delivery_outcome_unknown");
     expect(g.sent).toHaveLength(1);
+  });
+  it("sends one message when a retry changes the subject to the recovered format", async () => {
+    const summary = await buildSummary(
+      { ...row, started_at: "2026-11-24T04:11:00Z" },
+      [],
+      {},
+    );
+    const g = gasHarness();
+    const recent = renderSummary(summary, {
+      preparedAt: "2026-11-24T04:21:00Z",
+    });
+    const recovered = renderSummary(summary, {
+      preparedAt: "2026-11-30T04:21:00Z",
+    });
+    expect(recovered.subject).not.toBe(recent.subject);
+    expect(recovered.call_id).toBe(recent.call_id);
+    expect(recovered.idempotency_key).toBe(recent.idempotency_key);
+    expect(g.send(recent)).toMatchObject({ ok: true, sent: true });
+    expect(g.send(recovered)).toMatchObject({ ok: true, duplicate: true });
+    expect(g.sent).toHaveLength(1);
+  });
+  it("keeps a long recovered subject acceptable to Apps Script", async () => {
+    const summary = await buildSummary(
+      { ...row, started_at: "2026-11-24T04:11:00Z" },
+      [],
+      {},
+    );
+    const recovered = renderSummary(
+      { ...summary, counterpart: "A".repeat(110), title_it: "B".repeat(120) },
+      { preparedAt: "2026-11-30T04:21:00Z" },
+    );
+    expect(
+      recovered.subject.startsWith("Riepilogo recuperato — 24/11/2026 — "),
+    ).toBe(true);
+    expect(recovered.subject.length).toBeLessThanOrEqual(240);
+    expect(gasHarness().send(recovered)).toMatchObject({
+      ok: true,
+      sent: true,
+    });
   });
   it("rejects hostile HTML and subject header injection", async () => {
     const g = gasHarness(),

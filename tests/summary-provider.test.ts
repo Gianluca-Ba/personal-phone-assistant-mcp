@@ -16,7 +16,7 @@ function notificationDb(direction: "inbound" | "outbound" = "outbound") {
     CREATE TABLE calls (id TEXT, direction TEXT, created_at TEXT,
       started_at TEXT, ended_at TEXT, status TEXT);
     CREATE TABLE outbound_requests (id TEXT, conversation_id TEXT, status TEXT,
-      instructions TEXT, duration_seconds INTEGER);
+      instructions TEXT, duration_seconds INTEGER, started_at TEXT, answered_at TEXT);
     CREATE TABLE call_summaries (id TEXT, call_id TEXT, summary_it TEXT, outcome TEXT,
       action_required TEXT, notification_status TEXT, notification_attempts INTEGER,
       notification_next_attempt_at TEXT);
@@ -28,7 +28,7 @@ function notificationDb(direction: "inbound" | "outbound" = "outbound") {
   addCall.run(sentId, "inbound");
   if (direction === "outbound") {
     db.prepare(
-      "INSERT INTO outbound_requests VALUES ('request', ?, 'completed', 'Task only', 25)",
+      "INSERT INTO outbound_requests VALUES ('request', ?, 'completed', 'Task only', 25, NULL, NULL)",
     ).run(callId);
   }
   db.prepare(
@@ -109,6 +109,29 @@ const offlineInfer = async () => {
 };
 
 describe("shared notification and dashboard summary", () => {
+  it("uses the actual outbound call date when a report is imported later", async () => {
+    const { db, env, claimed } = notificationDb();
+    try {
+      db.exec(`
+        UPDATE outbound_requests SET started_at = '2020-01-01 15:05:00',
+          answered_at = '2020-01-01 15:05:12' WHERE id = 'request';
+      `);
+      const { fetcher } = telnyxMock();
+      const prepared = await prepareNotification(env, claimed(), {
+        fetcher,
+        infer: offlineInfer,
+      });
+      expect(prepared.created_at).toBe("2020-01-01T15:05:00.000Z");
+      expect(prepared.subject).toMatch(
+        /^Riepilogo recuperato — 02\/01\/2020 — /,
+      );
+      expect(prepared.text).toContain("Chiamata del 02/01/2020, 00:05 JST");
+      expect(prepared.text).toContain("Preparato per l’invio il");
+    } finally {
+      db.close();
+    }
+  });
+
   for (const direction of ["inbound", "outbound"] as const) {
     it(`stores the ${direction} report before returning the versioned email, preserving sent history`, async () => {
       const { db, env, saved, claimed } = notificationDb(direction);
@@ -182,7 +205,7 @@ describe("shared notification and dashboard summary", () => {
     const { db, env, saved, claimed } = notificationDb();
     try {
       db.prepare(
-        "INSERT INTO outbound_requests VALUES ('other-request', ?, 'completed', NULL, NULL)",
+        "INSERT INTO outbound_requests VALUES ('other-request', ?, 'completed', NULL, NULL, NULL, NULL)",
       ).run(callId);
       const { fetcher, events } = telnyxMock();
       await prepareNotification(env, claimed(), {
